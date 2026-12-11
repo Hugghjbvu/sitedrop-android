@@ -307,11 +307,12 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun discoverLanPcs(): String {
             val found = LinkedHashMap<String, JSONObject>()
-            var socket: DatagramSocket? = null
+            var socketRef: DatagramSocket? = null
             try {
-                socket = DatagramSocket()
-                socket.broadcast = true
-                socket.soTimeout = 350
+                val udpSocket = DatagramSocket()
+                socketRef = udpSocket
+                udpSocket.broadcast = true
+                udpSocket.soTimeout = 350
 
                 val payload = "SITEDROP_DISCOVER".toByteArray(Charsets.UTF_8)
                 val targets = LinkedHashSet<InetAddress>()
@@ -332,7 +333,7 @@ class MainActivity : AppCompatActivity() {
                 repeat(2) {
                     for (target in targets) {
                         try {
-                            socket.send(DatagramPacket(payload, payload.size, target, 4546))
+                            udpSocket.send(DatagramPacket(payload, payload.size, target, 4546))
                         } catch (_: Exception) {
                         }
                     }
@@ -341,7 +342,7 @@ class MainActivity : AppCompatActivity() {
                     while (System.currentTimeMillis() < deadline) {
                         try {
                             val packet = DatagramPacket(buf, buf.size)
-                            socket.receive(packet)
+                            udpSocket.receive(packet)
                             val text = String(packet.data, 0, packet.length, Charsets.UTF_8).trim()
                             val json = JSONObject(text)
                             val ip = json.optString("ip").ifBlank { packet.address.hostAddress ?: "" }
@@ -362,7 +363,7 @@ class MainActivity : AppCompatActivity() {
             } catch (_: Exception) {
             } finally {
                 try {
-                    socket?.close()
+                    socketRef?.close()
                 } catch (_: Exception) {
                 }
             }
@@ -402,12 +403,12 @@ class MainActivity : AppCompatActivity() {
             activeCancelFlags[uploadId] = cancelFlag
 
             Thread {
-                var conn: HttpURLConnection? = null
+                var connRef: HttpURLConnection? = null
                 try {
                     val inputStream = contentResolver.openInputStream(uri)
                         ?: throw IllegalStateException("Cannot open selected file")
 
-                    conn = (URL(uploadUrl).openConnection() as HttpURLConnection).apply {
+                    val connection = (URL(uploadUrl).openConnection() as HttpURLConnection).apply {
                         requestMethod = "POST"
                         doOutput = true
                         doInput = true
@@ -432,14 +433,15 @@ class MainActivity : AppCompatActivity() {
                             }
                         }
                     }
-                    activeConnections[uploadId] = conn
+                    connRef = connection
+                    activeConnections[uploadId] = connection
 
                     val buffer = ByteArray(262144)
                     var uploaded = 0L
                     var lastEmit = 0L
 
                     inputStream.use { input ->
-                        conn.outputStream.use { output ->
+                        connection.outputStream.use { output ->
                             while (true) {
                                 if (cancelFlag.get()) {
                                     throw InterruptedException("Upload cancelled")
@@ -463,8 +465,8 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
 
-                    val code = conn.responseCode
-                    val respStream = if (code in 200..299) conn.inputStream else conn.errorStream
+                    val code = connection.responseCode
+                    val respStream = if (code in 200..299) connection.inputStream else connection.errorStream
                     val respBody = respStream?.bufferedReader()?.use { it.readText() } ?: ""
                     val ok = code in 200..299
                     emitJs(
@@ -479,7 +481,7 @@ class MainActivity : AppCompatActivity() {
                     activeCancelFlags.remove(uploadId)
                     activeConnections.remove(uploadId)
                     try {
-                        conn?.disconnect()
+                        connRef?.disconnect()
                     } catch (_: Exception) {
                     }
                 }
