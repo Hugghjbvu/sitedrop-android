@@ -3,6 +3,7 @@ package com.sitedrop.mobile
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.content.ContentValues
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -17,14 +18,8 @@ import android.webkit.WebChromeClient
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
-import androidx.activity.result.contract.ActivityResultContracts
-import androidx.appcompat.app.AppCompatActivity
-import androidx.core.app.ActivityCompat
-import androidx.core.content.ContextCompat
-import androidx.core.content.FileProvider
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.File
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.HttpURLConnection
@@ -34,7 +29,7 @@ import java.net.URL
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
-class MainActivity : AppCompatActivity() {
+class MainActivity : Activity() {
 
     private lateinit var webView: WebView
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
@@ -45,66 +40,7 @@ class MainActivity : AppCompatActivity() {
     private val activeConnections = ConcurrentHashMap<String, HttpURLConnection>()
 
     private val appUrl = "https://hugghjbvu.github.io/sitedrop-office/"
-
-    private val filePickerLauncher = registerForActivityResult(
-        ActivityResultContracts.StartActivityForResult()
-    ) { result ->
-        val callback = filePathCallback
-        filePathCallback = null
-        if (callback == null) return@registerForActivityResult
-
-        if (result.resultCode != Activity.RESULT_OK) {
-            callback.onReceiveValue(null)
-            return@registerForActivityResult
-        }
-
-        val uris = mutableListOf<Uri>()
-        val data = result.data
-
-        if (data?.clipData != null) {
-            val count = data.clipData!!.itemCount
-            for (i in 0 until count) {
-                data.clipData!!.getItemAt(i)?.uri?.let { uris.add(it) }
-            }
-        } else if (data?.data != null) {
-            uris.add(data.data!!)
-        } else if (cameraPhotoUri != null) {
-            uris.add(cameraPhotoUri!!)
-        }
-
-        cameraPhotoUri = null
-        uris.forEach { cachePickedUri(it) }
-
-        if (uris.isNotEmpty()) {
-            callback.onReceiveValue(uris.toTypedArray())
-        } else {
-            callback.onReceiveValue(null)
-        }
-    }
-
-    private fun cachePickedUri(uri: Uri) {
-        try {
-            contentResolver.query(
-                uri,
-                arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
-                null,
-                null,
-                null
-            )?.use { cursor ->
-                if (cursor.moveToFirst()) {
-                    val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                    val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
-                    val name = if (nameIdx >= 0) cursor.getString(nameIdx) else null
-                    val size = if (sizeIdx >= 0) cursor.getLong(sizeIdx) else -1L
-                    if (!name.isNullOrBlank()) {
-                        pickedFileUris["$name::$size"] = uri
-                        pickedFileUris[name] = uri
-                    }
-                }
-            }
-        } catch (_: Exception) {
-        }
-    }
+    private val fileChooserRequestCode = 1001
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -200,20 +136,86 @@ class MainActivity : AppCompatActivity() {
         webView.loadUrl(appUrl)
     }
 
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != fileChooserRequestCode) return
+
+        val callback = filePathCallback
+        filePathCallback = null
+        if (callback == null) return
+
+        if (resultCode != RESULT_OK) {
+            cameraPhotoUri = null
+            callback.onReceiveValue(null)
+            return
+        }
+
+        val uris = mutableListOf<Uri>()
+        if (data?.clipData != null) {
+            val count = data.clipData!!.itemCount
+            for (i in 0 until count) {
+                data.clipData!!.getItemAt(i)?.uri?.let { uris.add(it) }
+            }
+        } else if (data?.data != null) {
+            uris.add(data.data!!)
+        } else if (cameraPhotoUri != null) {
+            uris.add(cameraPhotoUri!!)
+        }
+
+        cameraPhotoUri = null
+        uris.forEach { cachePickedUri(it) }
+
+        if (uris.isNotEmpty()) {
+            callback.onReceiveValue(uris.toTypedArray())
+        } else {
+            callback.onReceiveValue(null)
+        }
+    }
+
+    private fun cachePickedUri(uri: Uri) {
+        try {
+            contentResolver.query(
+                uri,
+                arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                    val name = if (nameIdx >= 0) cursor.getString(nameIdx) else null
+                    val size = if (sizeIdx >= 0) cursor.getLong(sizeIdx) else -1L
+                    if (!name.isNullOrBlank()) {
+                        pickedFileUris["$name::$size"] = uri
+                        pickedFileUris[name] = uri
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    @Suppress("DEPRECATION")
     private fun launchCamera() {
         try {
-            val photoFile = File.createTempFile("sitedrop_cam_", ".jpg", cacheDir)
-            val uri = FileProvider.getUriForFile(
-                this,
-                "${applicationContext.packageName}.fileprovider",
-                photoFile
-            )
+            val values = ContentValues().apply {
+                put(MediaStore.Images.Media.DISPLAY_NAME, "SiteDrop_${System.currentTimeMillis()}.jpg")
+                put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+            }
+            val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+            if (uri == null) {
+                filePathCallback?.onReceiveValue(null)
+                filePathCallback = null
+                return
+            }
             cameraPhotoUri = uri
             val intent = Intent(MediaStore.ACTION_IMAGE_CAPTURE).apply {
                 putExtra(MediaStore.EXTRA_OUTPUT, uri)
                 addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
-            filePickerLauncher.launch(intent)
+            startActivityForResult(intent, fileChooserRequestCode)
         } catch (_: Exception) {
             cameraPhotoUri = null
             filePathCallback?.onReceiveValue(null)
@@ -221,6 +223,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    @Suppress("DEPRECATION")
     private fun launchGallery(wantsImage: Boolean, wantsVideo: Boolean, allowMultiple: Boolean) {
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -234,7 +237,7 @@ class MainActivity : AppCompatActivity() {
                         putExtra(MediaStore.EXTRA_PICK_IMAGES_MAX, MediaStore.getPickImagesMaxLimit())
                     }
                 }
-                filePickerLauncher.launch(intent)
+                startActivityForResult(intent, fileChooserRequestCode)
             } else {
                 val intent = Intent(Intent.ACTION_PICK).apply {
                     setDataAndType(
@@ -250,13 +253,14 @@ class MainActivity : AppCompatActivity() {
                     }
                     putExtra(Intent.EXTRA_ALLOW_MULTIPLE, allowMultiple)
                 }
-                filePickerLauncher.launch(intent)
+                startActivityForResult(intent, fileChooserRequestCode)
             }
         } catch (_: Exception) {
             launchDocumentPicker(allowMultiple)
         }
     }
 
+    @Suppress("DEPRECATION")
     private fun launchDocumentPicker(allowMultiple: Boolean) {
         try {
             val intent = Intent(Intent.ACTION_GET_CONTENT).apply {
@@ -264,7 +268,7 @@ class MainActivity : AppCompatActivity() {
                 type = "*/*"
                 putExtra(Intent.EXTRA_ALLOW_MULTIPLE, allowMultiple)
             }
-            filePickerLauncher.launch(Intent.createChooser(intent, "Select File"))
+            startActivityForResult(Intent.createChooser(intent, "Select File"), fileChooserRequestCode)
         } catch (_: Exception) {
             filePathCallback?.onReceiveValue(null)
             filePathCallback = null
@@ -272,6 +276,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun requestRuntimePermissions() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
         val needed = mutableListOf(
             Manifest.permission.CAMERA,
             Manifest.permission.RECORD_AUDIO
@@ -283,10 +288,10 @@ class MainActivity : AppCompatActivity() {
             needed.add(Manifest.permission.READ_EXTERNAL_STORAGE)
         }
         val missing = needed.filter {
-            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
+            checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED
         }
         if (missing.isNotEmpty()) {
-            ActivityCompat.requestPermissions(this, missing.toTypedArray(), 101)
+            requestPermissions(missing.toTypedArray(), 101)
         }
     }
 
