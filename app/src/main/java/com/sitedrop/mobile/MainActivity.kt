@@ -84,7 +84,13 @@ class MainActivity : AppCompatActivity() {
 
     private fun cachePickedUri(uri: Uri) {
         try {
-            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { cursor ->
+            contentResolver.query(
+                uri,
+                arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+                null,
+                null,
+                null
+            )?.use { cursor ->
                 if (cursor.moveToFirst()) {
                     val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
                     val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
@@ -133,7 +139,7 @@ class MainActivity : AppCompatActivity() {
 
         webView.webChromeClient = object : WebChromeClient() {
             override fun onPermissionRequest(request: PermissionRequest?) {
-                runOnUiThread {
+                this@MainActivity.runOnUiThread {
                     request?.grant(request.resources)
                 }
             }
@@ -492,7 +498,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         private fun emitJs(script: String) {
-            runOnUiThread {
+            this@MainActivity.runOnUiThread {
                 if (this@MainActivity::webView.isInitialized) {
                     webView.evaluateJavascript(script, null)
                 }
