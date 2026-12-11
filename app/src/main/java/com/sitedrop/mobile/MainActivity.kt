@@ -48,13 +48,20 @@ class MainActivity : Activity() {
 
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
     private var cameraPhotoUri: Uri? = null
+    private var pendingPermissionRequest: PermissionRequest? = null
 
     private val pickedFileUris = ConcurrentHashMap<String, Uri>()
     private val activeCancelFlags = ConcurrentHashMap<String, AtomicBoolean>()
     private val activeConnections = ConcurrentHashMap<String, HttpURLConnection>()
+    private val pingCache = ConcurrentHashMap<String, Pair<Boolean, Long>>()
+
+    private val lanScannerRunning = AtomicBoolean(false)
+    @Volatile
+    private var cachedLanPcsJson: String = "[]"
 
     private val appUrl = "https://hugghjbvu.github.io/sitedrop-office/"
     private val fileChooserRequestCode = 1001
+    private val webPermissionRequestCode = 1002
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 
@@ -74,6 +81,7 @@ class MainActivity : Activity() {
         }
 
         requestRuntimePermissions()
+        startBackgroundLanScanner()
 
         val rootLayout = FrameLayout(this).apply {
             setBackgroundColor(Color.parseColor("#FFFFFF"))
@@ -130,8 +138,45 @@ class MainActivity : Activity() {
 
         webView.webChromeClient = object : WebChromeClient() {
             override fun onPermissionRequest(request: PermissionRequest?) {
+                if (request == null) return
                 this@MainActivity.runOnUiThread {
-                    request?.grant(request.resources)
+                    val resources = request.resources ?: emptyArray()
+                    val needsAudio = resources.contains(PermissionRequest.RESOURCE_AUDIO_CAPTURE)
+                    val needsCamera = resources.contains(PermissionRequest.RESOURCE_VIDEO_CAPTURE)
+
+                    val missing = mutableListOf<String>()
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                        if (needsAudio && checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                            missing.add(Manifest.permission.RECORD_AUDIO)
+                        }
+                        if (needsCamera && checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+                            missing.add(Manifest.permission.CAMERA)
+                        }
+                    }
+
+                    if (missing.isEmpty()) {
+                        try {
+                            request.grant(resources)
+                        } catch (_: Exception) {
+                        }
+                    } else {
+                        pendingPermissionRequest?.let {
+                            try {
+                                it.deny()
+                            } catch (_: Exception) {
+                            }
+                        }
+                        pendingPermissionRequest = request
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                            requestPermissions(missing.toTypedArray(), webPermissionRequestCode)
+                        }
+                    }
+                }
+            }
+
+            override fun onPermissionRequestCanceled(request: PermissionRequest?) {
+                if (pendingPermissionRequest == request) {
+                    pendingPermissionRequest = null
                 }
             }
 
@@ -190,6 +235,130 @@ class MainActivity : Activity() {
 
         rootLayout.postDelayed({ dismissSplash() }, 4500)
         webView.loadUrl(appUrl)
+    }
+
+    override fun onDestroy() {
+        lanScannerRunning.set(false)
+        pendingPermissionRequest?.let {
+            try {
+                it.deny()
+            } catch (_: Exception) {
+            }
+        }
+        pendingPermissionRequest = null
+        super.onDestroy()
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == webPermissionRequestCode) {
+            val req = pendingPermissionRequest
+            pendingPermissionRequest = null
+            if (req != null) {
+                val allGranted = grantResults.isNotEmpty() &&
+                    grantResults.all { it == PackageManager.PERMISSION_GRANTED }
+                try {
+                    if (allGranted) {
+                        req.grant(req.resources)
+                    } else {
+                        req.deny()
+                    }
+                } catch (_: Exception) {
+                }
+            }
+        }
+    }
+
+    private fun startBackgroundLanScanner() {
+        if (!lanScannerRunning.compareAndSet(false, true)) return
+        Thread {
+            while (lanScannerRunning.get()) {
+                try {
+                    cachedLanPcsJson = scanLanPcsBlocking()
+                } catch (_: Exception) {
+                }
+                try {
+                    Thread.sleep(8000)
+                } catch (_: InterruptedException) {
+                    break
+                }
+            }
+        }.apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    private fun scanLanPcsBlocking(): String {
+        val found = LinkedHashMap<String, JSONObject>()
+        var socketRef: DatagramSocket? = null
+        try {
+            val udpSocket = DatagramSocket()
+            socketRef = udpSocket
+            udpSocket.broadcast = true
+            udpSocket.soTimeout = 300
+
+            val payload = "SITEDROP_DISCOVER".toByteArray(Charsets.UTF_8)
+            val targets = LinkedHashSet<InetAddress>()
+            targets.add(InetAddress.getByName("255.255.255.255"))
+
+            try {
+                val interfaces = NetworkInterface.getNetworkInterfaces()
+                while (interfaces.hasMoreElements()) {
+                    val iface = interfaces.nextElement()
+                    if (iface.isLoopback || !iface.isUp) continue
+                    for (addr in iface.interfaceAddresses) {
+                        addr.broadcast?.let { targets.add(it) }
+                    }
+                }
+            } catch (_: Exception) {
+            }
+
+            repeat(2) {
+                for (target in targets) {
+                    try {
+                        udpSocket.send(DatagramPacket(payload, payload.size, target, 4546))
+                    } catch (_: Exception) {
+                    }
+                }
+                val deadline = System.currentTimeMillis() + 450
+                val buf = ByteArray(2048)
+                while (System.currentTimeMillis() < deadline) {
+                    try {
+                        val packet = DatagramPacket(buf, buf.size)
+                        udpSocket.receive(packet)
+                        val text = String(packet.data, 0, packet.length, Charsets.UTF_8).trim()
+                        val json = JSONObject(text)
+                        val ip = json.optString("ip").ifBlank { packet.address.hostAddress ?: "" }
+                        val pcName = json.optString("pcName")
+                        val port = json.optInt("port", 4545)
+                        if (ip.isNotBlank() && pcName.isNotBlank()) {
+                            val entry = JSONObject()
+                            entry.put("pcName", pcName)
+                            entry.put("ip", ip)
+                            entry.put("port", port)
+                            found[ip] = entry
+                        }
+                    } catch (_: Exception) {
+                        break
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        } finally {
+            try {
+                socketRef?.close()
+            } catch (_: Exception) {
+            }
+        }
+
+        val arr = JSONArray()
+        found.values.forEach { arr.put(it) }
+        return arr.toString()
     }
 
     private fun buildNativeSplashView(): LinearLayout {
@@ -454,80 +623,22 @@ class MainActivity : Activity() {
 
         @JavascriptInterface
         fun discoverLanPcs(): String {
-            val found = LinkedHashMap<String, JSONObject>()
-            var socketRef: DatagramSocket? = null
-            try {
-                val udpSocket = DatagramSocket()
-                socketRef = udpSocket
-                udpSocket.broadcast = true
-                udpSocket.soTimeout = 350
-
-                val payload = "SITEDROP_DISCOVER".toByteArray(Charsets.UTF_8)
-                val targets = LinkedHashSet<InetAddress>()
-                targets.add(InetAddress.getByName("255.255.255.255"))
-
-                try {
-                    val interfaces = NetworkInterface.getNetworkInterfaces()
-                    while (interfaces.hasMoreElements()) {
-                        val iface = interfaces.nextElement()
-                        if (iface.isLoopback || !iface.isUp) continue
-                        for (addr in iface.interfaceAddresses) {
-                            addr.broadcast?.let { targets.add(it) }
-                        }
-                    }
-                } catch (_: Exception) {
-                }
-
-                repeat(2) {
-                    for (target in targets) {
-                        try {
-                            udpSocket.send(DatagramPacket(payload, payload.size, target, 4546))
-                        } catch (_: Exception) {
-                        }
-                    }
-                    val deadline = System.currentTimeMillis() + 550
-                    val buf = ByteArray(2048)
-                    while (System.currentTimeMillis() < deadline) {
-                        try {
-                            val packet = DatagramPacket(buf, buf.size)
-                            udpSocket.receive(packet)
-                            val text = String(packet.data, 0, packet.length, Charsets.UTF_8).trim()
-                            val json = JSONObject(text)
-                            val ip = json.optString("ip").ifBlank { packet.address.hostAddress ?: "" }
-                            val pcName = json.optString("pcName")
-                            val port = json.optInt("port", 4545)
-                            if (ip.isNotBlank() && pcName.isNotBlank()) {
-                                val entry = JSONObject()
-                                entry.put("pcName", pcName)
-                                entry.put("ip", ip)
-                                entry.put("port", port)
-                                found[ip] = entry
-                            }
-                        } catch (_: Exception) {
-                            break
-                        }
-                    }
-                }
-            } catch (_: Exception) {
-            } finally {
-                try {
-                    socketRef?.close()
-                } catch (_: Exception) {
-                }
-            }
-
-            val arr = JSONArray()
-            found.values.forEach { arr.put(it) }
-            return arr.toString()
+            return cachedLanPcsJson
         }
 
         @JavascriptInterface
         fun pingLanPc(ip: String, port: Int): Boolean {
-            return try {
+            val key = "$ip:$port"
+            val now = System.currentTimeMillis()
+            val cached = pingCache[key]
+            if (cached != null && now - cached.second < 15_000L) {
+                return cached.first
+            }
+            val ok = try {
                 val conn = (URL("http://$ip:$port/ping").openConnection() as HttpURLConnection).apply {
                     requestMethod = "GET"
-                    connectTimeout = 1500
-                    readTimeout = 1500
+                    connectTimeout = 600
+                    readTimeout = 600
                 }
                 val code = conn.responseCode
                 conn.disconnect()
@@ -535,6 +646,8 @@ class MainActivity : Activity() {
             } catch (_: Exception) {
                 false
             }
+            pingCache[key] = Pair(ok, System.currentTimeMillis())
+            return ok
         }
 
         @JavascriptInterface
