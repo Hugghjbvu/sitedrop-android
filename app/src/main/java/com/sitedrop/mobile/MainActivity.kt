@@ -4,6 +4,7 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.DownloadManager
+import android.content.ContentValues
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
@@ -11,6 +12,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.provider.MediaStore
 import android.view.View
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
@@ -28,17 +30,22 @@ import org.json.JSONObject
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
+import java.net.NetworkInterface
 
 class MainActivity : Activity() {
 
     private lateinit var webView: WebView
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
     private var pendingWebPermission: PermissionRequest? = null
+    private var cameraPhotoUri: Uri? = null
+    private var pendingCameraLaunch = false
 
     companion object {
         private const val APP_URL = "https://hugghjbvu.github.io/sitedrop-office/"
         private const val FILE_CHOOSER_REQ = 1001
         private const val PERMISSION_REQ = 1002
+        private const val CAMERA_CAPTURE_REQ = 1003
+        private const val CAMERA_PERM_REQ = 1004
         private const val LAN_DISCOVERY_PORT = 4546
     }
 
@@ -105,6 +112,15 @@ class MainActivity : Activity() {
                 filePathCallback?.onReceiveValue(null)
                 filePathCallback = callback
 
+                if (params?.isCaptureEnabled == true) {
+                    if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+                        pendingCameraLaunch = true
+                        requestPermissions(arrayOf(Manifest.permission.CAMERA), CAMERA_PERM_REQ)
+                        return true
+                    }
+                    return launchCameraCapture()
+                }
+
                 val intent = Intent(Intent.ACTION_GET_CONTENT).apply {
                     addCategory(Intent.CATEGORY_OPENABLE)
                     putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
@@ -164,7 +180,43 @@ class MainActivity : Activity() {
         webView.loadUrl(APP_URL)
     }
 
+    private fun launchCameraCapture(): Boolean {
+        return try {
+            val values = ContentValues().apply {
+                put(MediaStore.Images.Media.DISPLAY_NAME, "SiteDrop_${System.currentTimeMillis()}.jpg")
+                put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+            }
+            val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+            cameraPhotoUri = uri
+            val captureIntent = Intent(MediaStore.ACTION_IMAGE_CAPTURE).apply {
+                putExtra(MediaStore.EXTRA_OUTPUT, uri)
+            }
+            startActivityForResult(captureIntent, CAMERA_CAPTURE_REQ)
+            true
+        } catch (_: Exception) {
+            filePathCallback?.onReceiveValue(null)
+            filePathCallback = null
+            cameraPhotoUri = null
+            false
+        }
+    }
+
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode == CAMERA_CAPTURE_REQ) {
+            val uri = cameraPhotoUri
+            cameraPhotoUri = null
+            if (resultCode == RESULT_OK && uri != null) {
+                filePathCallback?.onReceiveValue(arrayOf(uri))
+            } else {
+                if (uri != null) {
+                    try { contentResolver.delete(uri, null, null) } catch (_: Exception) {}
+                }
+                filePathCallback?.onReceiveValue(null)
+            }
+            filePathCallback = null
+            return
+        }
+
         if (requestCode == FILE_CHOOSER_REQ) {
             val results = mutableListOf<Uri>()
             if (resultCode == RESULT_OK && data != null) {
@@ -189,6 +241,19 @@ class MainActivity : Activity() {
         permissions: Array<out String>,
         grantResults: IntArray
     ) {
+        if (requestCode == CAMERA_PERM_REQ) {
+            val shouldLaunch = pendingCameraLaunch
+            pendingCameraLaunch = false
+            val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
+            if (shouldLaunch && granted) {
+                launchCameraCapture()
+            } else {
+                filePathCallback?.onReceiveValue(null)
+                filePathCallback = null
+            }
+            return
+        }
+
         if (requestCode == PERMISSION_REQ) {
             val req = pendingWebPermission
             pendingWebPermission = null
@@ -224,18 +289,31 @@ class MainActivity : Activity() {
             try {
                 socket = DatagramSocket()
                 socket.broadcast = true
-                socket.soTimeout = 350
+                socket.soTimeout = 400
 
                 val msg = "SITEDROP_DISCOVER".toByteArray(Charsets.UTF_8)
-                val packet = DatagramPacket(
-                    msg,
-                    msg.size,
-                    InetAddress.getByName("255.255.255.255"),
-                    LAN_DISCOVERY_PORT
-                )
-                socket.send(packet)
+                val targets = HashSet<InetAddress>()
+                targets.add(InetAddress.getByName("255.255.255.255"))
 
-                val deadline = System.currentTimeMillis() + 450
+                try {
+                    val ifaces = NetworkInterface.getNetworkInterfaces()
+                    while (ifaces.hasMoreElements()) {
+                        val iface = ifaces.nextElement()
+                        if (!iface.isLoopback && iface.isUp) {
+                            for (addr in iface.interfaceAddresses) {
+                                addr.broadcast?.let { targets.add(it) }
+                            }
+                        }
+                    }
+                } catch (_: Exception) {}
+
+                for (target in targets) {
+                    try {
+                        socket.send(DatagramPacket(msg, msg.size, target, LAN_DISCOVERY_PORT))
+                    } catch (_: Exception) {}
+                }
+
+                val deadline = System.currentTimeMillis() + 500
                 val buf = ByteArray(1024)
                 while (System.currentTimeMillis() < deadline) {
                     try {
