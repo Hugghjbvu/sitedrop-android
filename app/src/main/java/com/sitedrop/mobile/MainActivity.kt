@@ -121,19 +121,52 @@ class MainActivity : Activity() {
                     return launchCameraCapture()
                 }
 
-                val intent = Intent(Intent.ACTION_GET_CONTENT).apply {
-                    addCategory(Intent.CATEGORY_OPENABLE)
-                    putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
-                    val accept = params?.acceptTypes?.filter { it.isNotBlank() } ?: emptyList()
-                    type = if (accept.size == 1 && accept[0].contains("/")) accept[0] else "*/*"
+                val accept = params?.acceptTypes
+                    ?.flatMap { it.split(",") }
+                    ?.map { it.trim().lowercase() }
+                    ?.filter { it.isNotBlank() }
+                    ?: emptyList()
+
+                val isImageOnly = accept.isNotEmpty() && accept.all {
+                    it.startsWith("image/") || it in listOf(".jpg", ".jpeg", ".png", ".webp", ".heic", ".gif")
+                }
+
+                val intent = if (isImageOnly) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        Intent(MediaStore.ACTION_PICK_IMAGES).apply {
+                            type = "image/*"
+                            putExtra(MediaStore.EXTRA_PICK_IMAGES_MAX, MediaStore.getPickImagesMaxLimit())
+                        }
+                    } else {
+                        Intent(Intent.ACTION_PICK, MediaStore.Images.Media.EXTERNAL_CONTENT_URI).apply {
+                            type = "image/*"
+                            putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                        }
+                    }
+                } else {
+                    Intent(Intent.ACTION_GET_CONTENT).apply {
+                        addCategory(Intent.CATEGORY_OPENABLE)
+                        putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                        type = "*/*"
+                    }
                 }
 
                 return try {
-                    startActivityForResult(Intent.createChooser(intent, "Select Files"), FILE_CHOOSER_REQ)
+                    startActivityForResult(intent, FILE_CHOOSER_REQ)
                     true
                 } catch (_: Exception) {
-                    filePathCallback = null
-                    false
+                    val fallback = Intent(Intent.ACTION_GET_CONTENT).apply {
+                        addCategory(Intent.CATEGORY_OPENABLE)
+                        putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                        type = if (isImageOnly) "image/*" else "*/*"
+                    }
+                    try {
+                        startActivityForResult(Intent.createChooser(fallback, "Select Files"), FILE_CHOOSER_REQ)
+                        true
+                    } catch (_: Exception) {
+                        filePathCallback = null
+                        false
+                    }
                 }
             }
 
