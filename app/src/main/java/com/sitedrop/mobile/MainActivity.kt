@@ -6,11 +6,17 @@ import android.app.Activity
 import android.content.ContentValues
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.ColorStateList
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import android.view.Gravity
+import android.view.View
 import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
 import android.webkit.ValueCallback
@@ -18,6 +24,11 @@ import android.webkit.WebChromeClient
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.FrameLayout
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.TextView
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.DatagramPacket
@@ -32,6 +43,9 @@ import java.util.concurrent.atomic.AtomicBoolean
 class MainActivity : Activity() {
 
     private lateinit var webView: WebView
+    private lateinit var splashOverlay: LinearLayout
+    private var splashDismissed = false
+
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
     private var cameraPhotoUri: Uri? = null
 
@@ -42,14 +56,45 @@ class MainActivity : Activity() {
     private val appUrl = "https://hugghjbvu.github.io/sitedrop-office/"
     private val fileChooserRequestCode = 1001
 
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        window.statusBarColor = Color.parseColor("#F8FAFC")
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            @Suppress("DEPRECATION")
+            window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+        }
+
         requestRuntimePermissions()
 
-        webView = WebView(this)
-        setContentView(webView)
+        val rootLayout = FrameLayout(this).apply {
+            setBackgroundColor(Color.parseColor("#F8FAFC"))
+        }
+
+        webView = WebView(this).apply {
+            setBackgroundColor(Color.parseColor("#F8FAFC"))
+        }
+        rootLayout.addView(
+            webView,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+
+        splashOverlay = buildNativeSplashView()
+        rootLayout.addView(
+            splashOverlay,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+
+        setContentView(rootLayout)
 
         val settings = webView.settings
         settings.javaScriptEnabled = true
@@ -70,6 +115,11 @@ class MainActivity : Activity() {
         webView.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean {
                 return false
+            }
+
+            override fun onPageFinished(view: WebView?, url: String?) {
+                super.onPageFinished(view, url)
+                webView.postDelayed({ dismissSplash() }, 220)
             }
         }
 
@@ -133,7 +183,95 @@ class MainActivity : Activity() {
             }
         }
 
+        rootLayout.postDelayed({ dismissSplash() }, 4500)
         webView.loadUrl(appUrl)
+    }
+
+    private fun buildNativeSplashView(): LinearLayout {
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setBackgroundColor(Color.parseColor("#F8FAFC"))
+        }
+
+        val iconCard = FrameLayout(this).apply {
+            val bg = GradientDrawable().apply {
+                setColor(Color.WHITE)
+                cornerRadius = dp(24).toFloat()
+                setStroke(dp(1), Color.parseColor("#E2E8F0"))
+            }
+            background = bg
+            elevation = dp(8).toFloat()
+        }
+        val iconView = ImageView(this).apply {
+            setImageDrawable(applicationInfo.loadIcon(packageManager))
+            scaleType = ImageView.ScaleType.FIT_CENTER
+        }
+        val iconSize = dp(64)
+        iconCard.addView(
+            iconView,
+            FrameLayout.LayoutParams(iconSize, iconSize, Gravity.CENTER)
+        )
+        val cardSize = dp(92)
+        container.addView(iconCard, LinearLayout.LayoutParams(cardSize, cardSize))
+
+        val titleView = TextView(this).apply {
+            text = "Site Drop"
+            textSize = 24f
+            setTextColor(Color.parseColor("#0F172A"))
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            gravity = Gravity.CENTER
+        }
+        val titleLp = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply {
+            topMargin = dp(18)
+        }
+        container.addView(titleView, titleLp)
+
+        val subtitleView = TextView(this).apply {
+            text = "Office File Desk"
+            textSize = 13f
+            setTextColor(Color.parseColor("#64748B"))
+            gravity = Gravity.CENTER
+        }
+        val subLp = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply {
+            topMargin = dp(4)
+        }
+        container.addView(subtitleView, subLp)
+
+        val spinner = ProgressBar(this).apply {
+            isIndeterminate = true
+            indeterminateTintList = ColorStateList.valueOf(Color.parseColor("#F97316"))
+        }
+        val spinLp = LinearLayout.LayoutParams(dp(26), dp(26)).apply {
+            topMargin = dp(28)
+        }
+        container.addView(spinner, spinLp)
+
+        return container
+    }
+
+    private fun dismissSplash() {
+        if (splashDismissed) return
+        splashDismissed = true
+        this@MainActivity.runOnUiThread {
+            if (this@MainActivity::splashOverlay.isInitialized) {
+                splashOverlay.animate()
+                    .alpha(0f)
+                    .scaleX(1.04f)
+                    .scaleY(1.04f)
+                    .setDuration(320)
+                    .withEndAction {
+                        splashOverlay.visibility = View.GONE
+                    }
+                    .start()
+            }
+        }
     }
 
     @Deprecated("Deprecated in Java")
