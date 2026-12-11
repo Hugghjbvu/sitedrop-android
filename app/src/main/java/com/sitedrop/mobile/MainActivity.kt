@@ -3,61 +3,108 @@ package com.sitedrop.mobile
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
-import android.app.DownloadManager
-import android.content.ContentValues
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.os.Environment
 import android.provider.MediaStore
-import android.view.View
-import android.webkit.CookieManager
+import android.provider.OpenableColumns
 import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
-import android.webkit.URLUtil
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
-import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
-import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.net.DatagramPacket
 import java.net.DatagramSocket
+import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.NetworkInterface
+import java.net.URL
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 
-class MainActivity : Activity() {
+class MainActivity : AppCompatActivity() {
 
     private lateinit var webView: WebView
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
-    private var pendingWebPermission: PermissionRequest? = null
     private var cameraPhotoUri: Uri? = null
-    private var pendingCameraLaunch = false
 
-    companion object {
-        private const val APP_URL = "https://hugghjbvu.github.io/sitedrop-office/"
-        private const val FILE_CHOOSER_REQ = 1001
-        private const val PERMISSION_REQ = 1002
-        private const val CAMERA_CAPTURE_REQ = 1003
-        private const val CAMERA_PERM_REQ = 1004
-        private const val LAN_DISCOVERY_PORT = 4546
+    private val pickedFileUris = ConcurrentHashMap<String, Uri>()
+    private val activeCancelFlags = ConcurrentHashMap<String, AtomicBoolean>()
+    private val activeConnections = ConcurrentHashMap<String, HttpURLConnection>()
+
+    private val appUrl = "https://hugghjbvu.github.io/sitedrop-office/"
+
+    private val filePickerLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val callback = filePathCallback
+        filePathCallback = null
+        if (callback == null) return@registerForActivityResult
+
+        if (result.resultCode != Activity.RESULT_OK) {
+            callback.onReceiveValue(null)
+            return@registerForActivityResult
+        }
+
+        val uris = mutableListOf<Uri>()
+        val data = result.data
+
+        if (data?.clipData != null) {
+            val count = data.clipData!!.itemCount
+            for (i in 0 until count) {
+                data.clipData!!.getItemAt(i)?.uri?.let { uris.add(it) }
+            }
+        } else if (data?.data != null) {
+            uris.add(data.data!!)
+        } else if (cameraPhotoUri != null) {
+            uris.add(cameraPhotoUri!!)
+        }
+
+        cameraPhotoUri = null
+        uris.forEach { cachePickedUri(it) }
+
+        if (uris.isNotEmpty()) {
+            callback.onReceiveValue(uris.toTypedArray())
+        } else {
+            callback.onReceiveValue(null)
+        }
+    }
+
+    private fun cachePickedUri(uri: Uri) {
+        try {
+            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                    val name = if (nameIdx >= 0) cursor.getString(nameIdx) else null
+                    val size = if (sizeIdx >= 0) cursor.getLong(sizeIdx) else -1L
+                    if (!name.isNullOrBlank()) {
+                        pickedFileUris["$name::$size"] = uri
+                        pickedFileUris[name] = uri
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
     }
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            window.statusBarColor = Color.WHITE
-            @Suppress("DEPRECATION")
-            window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
-        }
+        requestRuntimePermissions()
 
         webView = WebView(this)
         setContentView(webView)
@@ -75,230 +122,166 @@ class MainActivity : Activity() {
         settings.displayZoomControls = false
         settings.useWideViewPort = true
         settings.loadWithOverviewMode = true
-        settings.cacheMode = WebSettings.LOAD_DEFAULT
 
-        CookieManager.getInstance().setAcceptCookie(true)
-        CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
-
-        webView.addJavascriptInterface(AndroidLanBridge(), "siteDropAndroid")
+        webView.addJavascriptInterface(SiteDropAndroidBridge(), "siteDropAndroid")
 
         webView.webViewClient = object : WebViewClient() {
-            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
-                val url = request?.url?.toString() ?: return false
-                if (url.startsWith("https://hugghjbvu.github.io") ||
-                    url.contains("firebase") ||
-                    url.contains("supabase.co") ||
-                    url.startsWith("http://192.168.") ||
-                    url.startsWith("http://10.") ||
-                    url.startsWith("http://172.")
-                ) {
-                    return false
-                }
-                return try {
-                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
-                    true
-                } catch (_: Exception) {
-                    false
-                }
+            override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean {
+                return false
             }
         }
 
         webView.webChromeClient = object : WebChromeClient() {
+            override fun onPermissionRequest(request: PermissionRequest?) {
+                runOnUiThread {
+                    request?.grant(request.resources)
+                }
+            }
+
             override fun onShowFileChooser(
-                view: WebView?,
+                webView: WebView?,
                 callback: ValueCallback<Array<Uri>>?,
-                params: FileChooserParams?
+                fileChooserParams: FileChooserParams?
             ): Boolean {
                 filePathCallback?.onReceiveValue(null)
                 filePathCallback = callback
 
-                if (params?.isCaptureEnabled == true) {
-                    if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
-                        pendingCameraLaunch = true
-                        requestPermissions(arrayOf(Manifest.permission.CAMERA), CAMERA_PERM_REQ)
-                        return true
-                    }
-                    return launchCameraCapture()
+                val allowMultiple = fileChooserParams?.mode == FileChooserParams.MODE_OPEN_MULTIPLE
+                val isCapture = fileChooserParams?.isCaptureEnabled == true
+                val accepts = fileChooserParams?.acceptTypes?.filter { it.isNotBlank() } ?: emptyList()
+
+                if (isCapture) {
+                    launchCamera()
+                    return true
                 }
 
-                val accept = params?.acceptTypes
-                    ?.flatMap { it.split(",") }
-                    ?.map { it.trim().lowercase() }
-                    ?.filter { it.isNotBlank() }
-                    ?: emptyList()
-
-                val isImageOnly = accept.isNotEmpty() && accept.all {
-                    it.startsWith("image/") || it in listOf(".jpg", ".jpeg", ".png", ".webp", ".heic", ".gif")
+                val wantsImage = accepts.any { it.contains("image", ignoreCase = true) }
+                val wantsVideo = accepts.any {
+                    it.contains("video", ignoreCase = true) ||
+                        it.contains(".mp4", ignoreCase = true) ||
+                        it.contains(".mov", ignoreCase = true) ||
+                        it.contains(".mkv", ignoreCase = true) ||
+                        it.contains(".avi", ignoreCase = true) ||
+                        it.contains(".webm", ignoreCase = true) ||
+                        it.contains(".3gp", ignoreCase = true)
+                }
+                val wantsDoc = accepts.isEmpty() || accepts.any {
+                    it == "*/*" ||
+                        it.contains("pdf", ignoreCase = true) ||
+                        it.contains("document", ignoreCase = true) ||
+                        it.contains("msword", ignoreCase = true) ||
+                        it.contains("excel", ignoreCase = true) ||
+                        it.contains("sheet", ignoreCase = true) ||
+                        it.contains("text/", ignoreCase = true) ||
+                        it.contains("application/", ignoreCase = true) ||
+                        it.contains(".pdf", ignoreCase = true) ||
+                        it.contains(".doc", ignoreCase = true) ||
+                        it.contains(".xls", ignoreCase = true) ||
+                        it.contains(".zip", ignoreCase = true)
                 }
 
-                val intent = if (isImageOnly) {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        Intent(MediaStore.ACTION_PICK_IMAGES).apply {
-                            type = "image/*"
-                            putExtra(MediaStore.EXTRA_PICK_IMAGES_MAX, MediaStore.getPickImagesMaxLimit())
-                        }
-                    } else {
-                        Intent(Intent.ACTION_PICK, MediaStore.Images.Media.EXTERNAL_CONTENT_URI).apply {
-                            type = "image/*"
-                            putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
-                        }
-                    }
+                val isGalleryPicker = (wantsImage || wantsVideo) && !wantsDoc
+
+                if (isGalleryPicker) {
+                    launchGallery(wantsImage, wantsVideo, allowMultiple)
                 } else {
-                    Intent(Intent.ACTION_GET_CONTENT).apply {
-                        addCategory(Intent.CATEGORY_OPENABLE)
-                        putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
-                        type = "*/*"
-                    }
+                    launchDocumentPicker(allowMultiple)
                 }
-
-                return try {
-                    startActivityForResult(intent, FILE_CHOOSER_REQ)
-                    true
-                } catch (_: Exception) {
-                    val fallback = Intent(Intent.ACTION_GET_CONTENT).apply {
-                        addCategory(Intent.CATEGORY_OPENABLE)
-                        putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
-                        type = if (isImageOnly) "image/*" else "*/*"
-                    }
-                    try {
-                        startActivityForResult(Intent.createChooser(fallback, "Select Files"), FILE_CHOOSER_REQ)
-                        true
-                    } catch (_: Exception) {
-                        filePathCallback = null
-                        false
-                    }
-                }
-            }
-
-            override fun onPermissionRequest(request: PermissionRequest?) {
-                if (request == null) return
-                val needed = mutableListOf<String>()
-                for (res in request.resources) {
-                    if (res == PermissionRequest.RESOURCE_AUDIO_CAPTURE &&
-                        checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED
-                    ) {
-                        needed.add(Manifest.permission.RECORD_AUDIO)
-                    }
-                    if (res == PermissionRequest.RESOURCE_VIDEO_CAPTURE &&
-                        checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED
-                    ) {
-                        needed.add(Manifest.permission.CAMERA)
-                    }
-                }
-
-                if (needed.isEmpty()) {
-                    runOnUiThread { request.grant(request.resources) }
-                } else {
-                    pendingWebPermission = request
-                    requestPermissions(needed.toTypedArray(), PERMISSION_REQ)
-                }
+                return true
             }
         }
 
-        webView.setDownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
-            try {
-                val req = DownloadManager.Request(Uri.parse(url))
-                val fileName = URLUtil.guessFileName(url, contentDisposition, mimeType)
-                req.setMimeType(mimeType)
-                req.addRequestHeader("User-Agent", userAgent)
-                req.setTitle(fileName)
-                req.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-                req.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName)
-                val dm = getSystemService(DOWNLOAD_SERVICE) as DownloadManager
-                dm.enqueue(req)
-                Toast.makeText(this, "Downloading $fileName", Toast.LENGTH_SHORT).show()
-            } catch (_: Exception) {}
-        }
-
-        webView.loadUrl(APP_URL)
+        webView.loadUrl(appUrl)
     }
 
-    private fun launchCameraCapture(): Boolean {
-        return try {
-            val values = ContentValues().apply {
-                put(MediaStore.Images.Media.DISPLAY_NAME, "SiteDrop_${System.currentTimeMillis()}.jpg")
-                put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-            }
-            val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+    private fun launchCamera() {
+        try {
+            val photoFile = File.createTempFile("sitedrop_cam_", ".jpg", cacheDir)
+            val uri = FileProvider.getUriForFile(
+                this,
+                "${applicationContext.packageName}.fileprovider",
+                photoFile
+            )
             cameraPhotoUri = uri
-            val captureIntent = Intent(MediaStore.ACTION_IMAGE_CAPTURE).apply {
+            val intent = Intent(MediaStore.ACTION_IMAGE_CAPTURE).apply {
                 putExtra(MediaStore.EXTRA_OUTPUT, uri)
+                addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
-            startActivityForResult(captureIntent, CAMERA_CAPTURE_REQ)
-            true
+            filePickerLauncher.launch(intent)
+        } catch (_: Exception) {
+            cameraPhotoUri = null
+            filePathCallback?.onReceiveValue(null)
+            filePathCallback = null
+        }
+    }
+
+    private fun launchGallery(wantsImage: Boolean, wantsVideo: Boolean, allowMultiple: Boolean) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                val intent = Intent(MediaStore.ACTION_PICK_IMAGES).apply {
+                    if (wantsImage && !wantsVideo) {
+                        type = "image/*"
+                    } else if (wantsVideo && !wantsImage) {
+                        type = "video/*"
+                    }
+                    if (allowMultiple) {
+                        putExtra(MediaStore.EXTRA_PICK_IMAGES_MAX, MediaStore.getPickImagesMaxLimit())
+                    }
+                }
+                filePickerLauncher.launch(intent)
+            } else {
+                val intent = Intent(Intent.ACTION_PICK).apply {
+                    setDataAndType(
+                        MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                        when {
+                            wantsImage && wantsVideo -> "image/* video/*"
+                            wantsVideo -> "video/*"
+                            else -> "image/*"
+                        }
+                    )
+                    if (wantsImage && wantsVideo) {
+                        putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("image/*", "video/*"))
+                    }
+                    putExtra(Intent.EXTRA_ALLOW_MULTIPLE, allowMultiple)
+                }
+                filePickerLauncher.launch(intent)
+            }
+        } catch (_: Exception) {
+            launchDocumentPicker(allowMultiple)
+        }
+    }
+
+    private fun launchDocumentPicker(allowMultiple: Boolean) {
+        try {
+            val intent = Intent(Intent.ACTION_GET_CONTENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "*/*"
+                putExtra(Intent.EXTRA_ALLOW_MULTIPLE, allowMultiple)
+            }
+            filePickerLauncher.launch(Intent.createChooser(intent, "Select File"))
         } catch (_: Exception) {
             filePathCallback?.onReceiveValue(null)
             filePathCallback = null
-            cameraPhotoUri = null
-            false
         }
     }
 
-    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
-        if (requestCode == CAMERA_CAPTURE_REQ) {
-            val uri = cameraPhotoUri
-            cameraPhotoUri = null
-            if (resultCode == RESULT_OK && uri != null) {
-                filePathCallback?.onReceiveValue(arrayOf(uri))
-            } else {
-                if (uri != null) {
-                    try { contentResolver.delete(uri, null, null) } catch (_: Exception) {}
-                }
-                filePathCallback?.onReceiveValue(null)
-            }
-            filePathCallback = null
-            return
+    private fun requestRuntimePermissions() {
+        val needed = mutableListOf(
+            Manifest.permission.CAMERA,
+            Manifest.permission.RECORD_AUDIO
+        )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            needed.add(Manifest.permission.READ_MEDIA_IMAGES)
+            needed.add(Manifest.permission.READ_MEDIA_VIDEO)
+        } else {
+            needed.add(Manifest.permission.READ_EXTERNAL_STORAGE)
         }
-
-        if (requestCode == FILE_CHOOSER_REQ) {
-            val results = mutableListOf<Uri>()
-            if (resultCode == RESULT_OK && data != null) {
-                val clip = data.clipData
-                if (clip != null) {
-                    for (i in 0 until clip.itemCount) {
-                        clip.getItemAt(i)?.uri?.let { results.add(it) }
-                    }
-                } else {
-                    data.data?.let { results.add(it) }
-                }
-            }
-            filePathCallback?.onReceiveValue(if (results.isEmpty()) null else results.toTypedArray())
-            filePathCallback = null
-            return
+        val missing = needed.filter {
+            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
         }
-        super.onActivityResult(requestCode, resultCode, data)
-    }
-
-    override fun onRequestPermissionsResult(
-        requestCode: Int,
-        permissions: Array<out String>,
-        grantResults: IntArray
-    ) {
-        if (requestCode == CAMERA_PERM_REQ) {
-            val shouldLaunch = pendingCameraLaunch
-            pendingCameraLaunch = false
-            val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
-            if (shouldLaunch && granted) {
-                launchCameraCapture()
-            } else {
-                filePathCallback?.onReceiveValue(null)
-                filePathCallback = null
-            }
-            return
+        if (missing.isNotEmpty()) {
+            ActivityCompat.requestPermissions(this, missing.toTypedArray(), 101)
         }
-
-        if (requestCode == PERMISSION_REQ) {
-            val req = pendingWebPermission
-            pendingWebPermission = null
-            if (req != null) {
-                val allGranted = grantResults.isNotEmpty() && grantResults.all { it == PackageManager.PERMISSION_GRANTED }
-                runOnUiThread {
-                    if (allGranted) req.grant(req.resources) else req.deny()
-                }
-            }
-            return
-        }
-        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
     }
 
     @Deprecated("Deprecated in Java")
@@ -306,75 +289,214 @@ class MainActivity : Activity() {
         if (this::webView.isInitialized && webView.canGoBack()) {
             webView.goBack()
         } else {
-            moveTaskToBack(true)
+            super.onBackPressed()
         }
     }
 
-    inner class AndroidLanBridge {
+    inner class SiteDropAndroidBridge {
+
         @JavascriptInterface
         fun isAndroidApp(): Boolean = true
 
         @JavascriptInterface
         fun discoverLanPcs(): String {
-            val found = JSONArray()
-            val seen = HashSet<String>()
+            val found = LinkedHashMap<String, JSONObject>()
             var socket: DatagramSocket? = null
             try {
                 socket = DatagramSocket()
                 socket.broadcast = true
-                socket.soTimeout = 400
+                socket.soTimeout = 350
 
-                val msg = "SITEDROP_DISCOVER".toByteArray(Charsets.UTF_8)
-                val targets = HashSet<InetAddress>()
+                val payload = "SITEDROP_DISCOVER".toByteArray(Charsets.UTF_8)
+                val targets = LinkedHashSet<InetAddress>()
                 targets.add(InetAddress.getByName("255.255.255.255"))
 
                 try {
-                    val ifaces = NetworkInterface.getNetworkInterfaces()
-                    while (ifaces.hasMoreElements()) {
-                        val iface = ifaces.nextElement()
-                        if (!iface.isLoopback && iface.isUp) {
-                            for (addr in iface.interfaceAddresses) {
-                                addr.broadcast?.let { targets.add(it) }
-                            }
+                    val interfaces = NetworkInterface.getNetworkInterfaces()
+                    while (interfaces.hasMoreElements()) {
+                        val iface = interfaces.nextElement()
+                        if (iface.isLoopback || !iface.isUp) continue
+                        for (addr in iface.interfaceAddresses) {
+                            addr.broadcast?.let { targets.add(it) }
                         }
                     }
-                } catch (_: Exception) {}
-
-                for (target in targets) {
-                    try {
-                        socket.send(DatagramPacket(msg, msg.size, target, LAN_DISCOVERY_PORT))
-                    } catch (_: Exception) {}
+                } catch (_: Exception) {
                 }
 
-                val deadline = System.currentTimeMillis() + 500
-                val buf = ByteArray(1024)
-                while (System.currentTimeMillis() < deadline) {
-                    try {
-                        val resp = DatagramPacket(buf, buf.size)
-                        socket.receive(resp)
-                        val text = String(resp.data, 0, resp.length, Charsets.UTF_8).trim()
-                        val obj = JSONObject(text)
-                        val ip = obj.optString("ip", resp.address.hostAddress ?: "")
-                        val port = obj.optInt("port", 4545)
-                        val pcName = obj.optString("pcName", "")
-                        val key = "$ip:$port"
-                        if (ip.isNotBlank() && seen.add(key)) {
-                            found.put(JSONObject().apply {
-                                put("ip", ip)
-                                put("port", port)
-                                put("pcName", pcName)
-                                put("url", "http://$ip:$port")
-                            })
+                repeat(2) {
+                    for (target in targets) {
+                        try {
+                            socket.send(DatagramPacket(payload, payload.size, target, 4546))
+                        } catch (_: Exception) {
                         }
-                    } catch (_: Exception) {
-                        break
+                    }
+                    val deadline = System.currentTimeMillis() + 550
+                    val buf = ByteArray(2048)
+                    while (System.currentTimeMillis() < deadline) {
+                        try {
+                            val packet = DatagramPacket(buf, buf.size)
+                            socket.receive(packet)
+                            val text = String(packet.data, 0, packet.length, Charsets.UTF_8).trim()
+                            val json = JSONObject(text)
+                            val ip = json.optString("ip").ifBlank { packet.address.hostAddress ?: "" }
+                            val pcName = json.optString("pcName")
+                            val port = json.optInt("port", 4545)
+                            if (ip.isNotBlank() && pcName.isNotBlank()) {
+                                val entry = JSONObject()
+                                entry.put("pcName", pcName)
+                                entry.put("ip", ip)
+                                entry.put("port", port)
+                                found[ip] = entry
+                            }
+                        } catch (_: Exception) {
+                            break
+                        }
                     }
                 }
             } catch (_: Exception) {
             } finally {
-                try { socket?.close() } catch (_: Exception) {}
+                try {
+                    socket?.close()
+                } catch (_: Exception) {
+                }
             }
-            return found.toString()
+
+            val arr = JSONArray()
+            found.values.forEach { arr.put(it) }
+            return arr.toString()
+        }
+
+        @JavascriptInterface
+        fun pingLanPc(ip: String, port: Int): Boolean {
+            return try {
+                val conn = (URL("http://$ip:$port/ping").openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 1500
+                    readTimeout = 1500
+                }
+                val code = conn.responseCode
+                conn.disconnect()
+                code in 200..299
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        @JavascriptInterface
+        fun uploadToLan(
+            uploadUrl: String,
+            fileName: String,
+            fileSize: Long,
+            mimeType: String,
+            headersJson: String,
+            uploadId: String
+        ): Boolean {
+            val uri = pickedFileUris["$fileName::$fileSize"] ?: pickedFileUris[fileName] ?: return false
+            val cancelFlag = AtomicBoolean(false)
+            activeCancelFlags[uploadId] = cancelFlag
+
+            Thread {
+                var conn: HttpURLConnection? = null
+                try {
+                    val inputStream = contentResolver.openInputStream(uri)
+                        ?: throw IllegalStateException("Cannot open selected file")
+
+                    conn = (URL(uploadUrl).openConnection() as HttpURLConnection).apply {
+                        requestMethod = "POST"
+                        doOutput = true
+                        doInput = true
+                        useCaches = false
+                        connectTimeout = 10000
+                        readTimeout = 0
+                        if (fileSize > 0) {
+                            setFixedLengthStreamingMode(fileSize)
+                        } else {
+                            setChunkedStreamingMode(262144)
+                        }
+                        setRequestProperty(
+                            "Content-Type",
+                            mimeType.ifBlank { "application/octet-stream" }
+                        )
+                        if (headersJson.isNotBlank()) {
+                            val hdrs = JSONObject(headersJson)
+                            val keys = hdrs.keys()
+                            while (keys.hasNext()) {
+                                val k = keys.next()
+                                setRequestProperty(k, hdrs.optString(k, ""))
+                            }
+                        }
+                    }
+                    activeConnections[uploadId] = conn
+
+                    val buffer = ByteArray(262144)
+                    var uploaded = 0L
+                    var lastEmit = 0L
+
+                    inputStream.use { input ->
+                        conn.outputStream.use { output ->
+                            while (true) {
+                                if (cancelFlag.get()) {
+                                    throw InterruptedException("Upload cancelled")
+                                }
+                                val read = input.read(buffer)
+                                if (read == -1) break
+                                output.write(buffer, 0, read)
+                                uploaded += read
+                                val now = System.currentTimeMillis()
+                                if (now - lastEmit >= 250 || (fileSize > 0 && uploaded >= fileSize)) {
+                                    lastEmit = now
+                                    val pct = if (fileSize > 0) {
+                                        ((uploaded * 100) / fileSize).toInt().coerceIn(0, 100)
+                                    } else {
+                                        0
+                                    }
+                                    emitJs("window.__siteDropLanProgress && window.__siteDropLanProgress(${JSONObject.quote(uploadId)}, $pct, $uploaded)")
+                                }
+                            }
+                            output.flush()
+                        }
+                    }
+
+                    val code = conn.responseCode
+                    val respStream = if (code in 200..299) conn.inputStream else conn.errorStream
+                    val respBody = respStream?.bufferedReader()?.use { it.readText() } ?: ""
+                    val ok = code in 200..299
+                    emitJs(
+                        "window.__siteDropLanComplete && window.__siteDropLanComplete(${JSONObject.quote(uploadId)}, $ok, $code, ${JSONObject.quote(respBody)})"
+                    )
+                } catch (e: Exception) {
+                    val msg = if (cancelFlag.get()) "cancelled" else (e.message ?: "LAN upload failed")
+                    emitJs(
+                        "window.__siteDropLanComplete && window.__siteDropLanComplete(${JSONObject.quote(uploadId)}, false, 0, ${JSONObject.quote(msg)})"
+                    )
+                } finally {
+                    activeCancelFlags.remove(uploadId)
+                    activeConnections.remove(uploadId)
+                    try {
+                        conn?.disconnect()
+                    } catch (_: Exception) {
+                    }
+                }
+            }.start()
+
+            return true
+        }
+
+        @JavascriptInterface
+        fun cancelLanUpload(uploadId: String) {
+            activeCancelFlags[uploadId]?.set(true)
+            try {
+                activeConnections[uploadId]?.disconnect()
+            } catch (_: Exception) {
+            }
+        }
+
+        private fun emitJs(script: String) {
+            runOnUiThread {
+                if (this@MainActivity::webView.isInitialized) {
+                    webView.evaluateJavascript(script, null)
+                }
+            }
         }
     }
 }
