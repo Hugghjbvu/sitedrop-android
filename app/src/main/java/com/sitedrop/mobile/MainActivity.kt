@@ -626,6 +626,11 @@ class MainActivity : Activity() {
     }
 
     private fun resolveMimeType(uri: Uri, fileName: String, fallbackMime: String): String {
+        // Providers may report APK archives as ZIP and EXE files as generic binary.
+        when (fileName.substringAfterLast('.', "").lowercase()) {
+            "apk" -> return "application/vnd.android.package-archive"
+            "exe" -> return "application/vnd.microsoft.portable-executable"
+        }
         val fromResolver = try {
             contentResolver.getType(uri)
         } catch (_: Exception) {
