@@ -1,4 +1,4 @@
-package com.sitedrop.app
+package com.sitedrop.mobile
 
 import android.Manifest
 import android.annotation.SuppressLint
@@ -95,8 +95,6 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        configureWhiteSystemBars()
-
         val rootLayout = FrameLayout(this).apply {
             setBackgroundColor(Color.WHITE)
         }
@@ -113,6 +111,9 @@ class MainActivity : Activity() {
         rootLayout.addView(webView)
         rootLayout.addView(splashOverlay)
         setContentView(rootLayout)
+
+        // Apply white status & nav bars AFTER setContentView so DecorView is ready
+        configureWhiteSystemBars()
 
         setupWebView()
         startBackgroundLanScanner()
@@ -132,26 +133,29 @@ class MainActivity : Activity() {
     }
 
     private fun configureWhiteSystemBars() {
-        window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
-        window.statusBarColor = Color.WHITE
-        window.navigationBarColor = Color.WHITE
+        try {
+            window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
+            window.statusBarColor = Color.WHITE
+            window.navigationBarColor = Color.WHITE
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            window.insetsController?.setSystemBarsAppearance(
-                WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
-                    WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS,
-                WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
-                    WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
-            )
-        } else {
-            @Suppress("DEPRECATION")
-            var flags = window.decorView.systemUiVisibility or View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                window.insetsController?.setSystemBarsAppearance(
+                    WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                        WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS,
+                    WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                        WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+                )
+            } else {
                 @Suppress("DEPRECATION")
-                flags = flags or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+                var flags = window.decorView.systemUiVisibility or View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    @Suppress("DEPRECATION")
+                    flags = flags or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+                }
+                @Suppress("DEPRECATION")
+                window.decorView.systemUiVisibility = flags
             }
-            @Suppress("DEPRECATION")
-            window.decorView.systemUiVisibility = flags
+        } catch (_: Exception) {
         }
     }
 
@@ -166,7 +170,7 @@ class MainActivity : Activity() {
             )
 
             val title = TextView(this@MainActivity).apply {
-                text = "SiteDrop"
+                text = "Site Drop"
                 textSize = 28f
                 setTypeface(null, Typeface.BOLD)
                 setTextColor(Color.parseColor("#0F172A"))
