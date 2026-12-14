@@ -15,9 +15,11 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import android.util.Base64
 import android.view.Gravity
 import android.view.View
 import android.webkit.JavascriptInterface
+import android.webkit.MimeTypeMap
 import android.webkit.PermissionRequest
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
@@ -31,13 +33,16 @@ import android.widget.ProgressBar
 import android.widget.TextView
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.NetworkInterface
 import java.net.URL
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity : Activity() {
@@ -45,12 +50,19 @@ class MainActivity : Activity() {
     private lateinit var webView: WebView
     private lateinit var splashOverlay: LinearLayout
     private var splashDismissed = false
+    @Volatile
+    private var pageLoaded = false
 
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
     private var cameraPhotoUri: Uri? = null
     private var pendingPermissionRequest: PermissionRequest? = null
 
     private val pickedFileUris = ConcurrentHashMap<String, Uri>()
+    private val sharedFileUris = ConcurrentHashMap<String, Uri>()
+    private val pendingSharedItems = CopyOnWriteArrayList<JSONObject>()
+    @Volatile
+    private var pendingSharedText: String = ""
+
     private val activeCancelFlags = ConcurrentHashMap<String, AtomicBoolean>()
     private val activeConnections = ConcurrentHashMap<String, HttpURLConnection>()
     private val pingCache = ConcurrentHashMap<String, Pair<Boolean, Long>>()
@@ -62,6 +74,7 @@ class MainActivity : Activity() {
     private val appUrl = "https://hugghjbvu.github.io/sitedrop-office/"
     private val fileChooserRequestCode = 1001
     private val webPermissionRequestCode = 1002
+    private val maxInlineShareBytes = 50L * 1024L * 1024L
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 
@@ -132,7 +145,11 @@ class MainActivity : Activity() {
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
+                pageLoaded = true
                 webView.postDelayed({ dismissSplash() }, 220)
+                if (pendingSharedItems.isNotEmpty() || pendingSharedText.isNotBlank()) {
+                    webView.postDelayed({ notifyWebOfPendingShare() }, 450)
+                }
             }
         }
 
@@ -233,8 +250,138 @@ class MainActivity : Activity() {
             }
         }
 
+        handleIncomingShareIntent(intent)
         rootLayout.postDelayed({ dismissSplash() }, 4500)
         webView.loadUrl(appUrl)
+    }
+
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingShareIntent(intent)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun handleIncomingShareIntent(intent: Intent?) {
+        if (intent == null) return
+        val action = intent.action ?: return
+        if (action != Intent.ACTION_SEND && action != Intent.ACTION_SEND_MULTIPLE) return
+
+        val uris = mutableListOf<Uri>()
+        if (action == Intent.ACTION_SEND) {
+            val singleUri: Uri? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+            } else {
+                intent.getParcelableExtra(Intent.EXTRA_STREAM)
+            }
+            if (singleUri != null) {
+                uris.add(singleUri)
+            }
+        } else if (action == Intent.ACTION_SEND_MULTIPLE) {
+            val list: ArrayList<Uri>? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+            } else {
+                intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM)
+            }
+            if (list != null) {
+                uris.addAll(list)
+            }
+        }
+
+        val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)?.trim() ?: ""
+        if (uris.isEmpty() && sharedText.isBlank()) return
+
+        pendingSharedItems.clear()
+        pendingSharedText = sharedText
+
+        val fallbackMime = intent.type ?: "application/octet-stream"
+        for (uri in uris) {
+            try {
+                val meta = resolveUriMetadata(uri, fallbackMime)
+                val shareId = "sh_${UUID.randomUUID().toString().replace("-", "").take(12)}"
+                sharedFileUris[shareId] = uri
+                pickedFileUris["${meta.name}::${meta.size}"] = uri
+                pickedFileUris[meta.name] = uri
+
+                val obj = JSONObject()
+                obj.put("shareId", shareId)
+                obj.put("name", meta.name)
+                obj.put("mimeType", meta.mimeType)
+                obj.put("size", meta.size)
+                obj.put("isLarge", meta.size > maxInlineShareBytes)
+                pendingSharedItems.add(obj)
+            } catch (_: Exception) {
+            }
+        }
+
+        // Prevent re-processing the same intent on configuration change
+        intent.action = null
+
+        if (pageLoaded) {
+            notifyWebOfPendingShare()
+        }
+    }
+
+    private data class UriMeta(val name: String, val size: Long, val mimeType: String)
+
+    private fun resolveUriMetadata(uri: Uri, fallbackMime: String): UriMeta {
+        var name: String? = null
+        var size = -1L
+        try {
+            contentResolver.query(
+                uri,
+                arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                    if (nameIdx >= 0) name = cursor.getString(nameIdx)
+                    if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) size = cursor.getLong(sizeIdx)
+                }
+            }
+        } catch (_: Exception) {
+        }
+
+        if (size < 0L) {
+            try {
+                contentResolver.openAssetFileDescriptor(uri, "r")?.use { afd ->
+                    if (afd.length >= 0) size = afd.length
+                }
+            } catch (_: Exception) {
+            }
+        }
+
+        var mime = contentResolver.getType(uri)
+        if (mime.isNullOrBlank() || mime == "*/*") {
+            mime = if (fallbackMime.isNotBlank() && fallbackMime != "*/*") {
+                fallbackMime
+            } else {
+                "application/octet-stream"
+            }
+        }
+
+        val safeName = if (!name.isNullOrBlank()) {
+            name!!.trim()
+        } else {
+            val ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(mime) ?: "bin"
+            "Shared_${System.currentTimeMillis()}.$ext"
+        }
+
+        return UriMeta(safeName, if (size > 0L) size else 0L, mime)
+    }
+
+    private fun notifyWebOfPendingShare() {
+        this@MainActivity.runOnUiThread {
+            if (this@MainActivity::webView.isInitialized) {
+                webView.evaluateJavascript(
+                    "window.__siteDropNativeShare && window.__siteDropNativeShare();",
+                    null
+                )
+            }
+        }
     }
 
     override fun onDestroy() {
@@ -620,6 +767,47 @@ class MainActivity : Activity() {
 
         @JavascriptInterface
         fun isAndroidApp(): Boolean = true
+
+        @JavascriptInterface
+        fun consumePendingSharedFiles(): String {
+            val filesArr = JSONArray()
+            val snapshot = ArrayList(pendingSharedItems)
+            pendingSharedItems.clear()
+            for (item in snapshot) {
+                filesArr.put(item)
+            }
+            val text = pendingSharedText
+            pendingSharedText = ""
+
+            val result = JSONObject()
+            result.put("files", filesArr)
+            result.put("text", text)
+            return result.toString()
+        }
+
+        @JavascriptInterface
+        fun readSharedFileBase64(shareId: String): String {
+            val uri = sharedFileUris[shareId] ?: return ""
+            return try {
+                contentResolver.openInputStream(uri)?.use { input ->
+                    val baos = ByteArrayOutputStream()
+                    val buf = ByteArray(65536)
+                    var total = 0L
+                    while (true) {
+                        val read = input.read(buf)
+                        if (read == -1) break
+                        total += read
+                        if (total > maxInlineShareBytes) {
+                            return ""
+                        }
+                        baos.write(buf, 0, read)
+                    }
+                    Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
+                } ?: ""
+            } catch (_: Exception) {
+                ""
+            }
+        }
 
         @JavascriptInterface
         fun discoverLanPcs(): String {
