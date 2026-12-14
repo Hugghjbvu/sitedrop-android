@@ -132,6 +132,23 @@ class MainActivity : Activity() {
         webView.loadUrl(APP_URL)
     }
 
+    private val updater by lazy {
+        AppUpdates(this) {
+            activeUploads.isEmpty() && !shareBatchLoading.get() &&
+                filePathCallback == null && pendingWebPermissionRequest == null
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        updater.resume()
+    }
+
+    override fun onPause() {
+        updater.pause()
+        super.onPause()
+    }
+
     override fun onNewIntent(intent: Intent?) {
         super.onNewIntent(intent)
         if (intent != null) {
