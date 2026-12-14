@@ -81,6 +81,8 @@ class MainActivity : Activity() {
 
     // Cached URI lookup for zero-RAM LAN disk streaming (both picked & shared files)
     private val pickedFileUris = ConcurrentHashMap<String, Uri>()
+    // Document providers can omit SIZE even though WebView supplies File.size.
+    private val unknownSizePicks = ConcurrentHashMap<String, Uri>()
 
     // Native Share Receiver state (zero-RAM metadata queue + on-demand URI map)
     private val sharedFileUris = ConcurrentHashMap<String, Uri>()
@@ -604,6 +606,7 @@ class MainActivity : Activity() {
         if (size > 0L) {
             pickedFileUris["$name::$size"] = uri
         }
+        if (size <= 0L) unknownSizePicks[name] = uri else unknownSizePicks.remove(name)
         pickedFileUris[name] = uri
     }
 
@@ -715,7 +718,8 @@ class MainActivity : Activity() {
                     val msg = String(recv.data, 0, recv.length, Charsets.UTF_8).trim()
                     val obj = JSONObject(msg)
                     val pcName = obj.optString("pcName", "").trim()
-                    val ip = obj.optString("ip", recv.address?.hostAddress ?: "").trim()
+                    // A multi-adapter PC can advertise a VPN address instead of its Wi-Fi address.
+                    val ip = recv.address?.hostAddress ?: continue
                     val port = obj.optInt("port", 4545)
                     if (pcName.isNotEmpty() && ip.isNotEmpty()) {
                         val item = JSONObject().apply {
@@ -842,9 +846,18 @@ class MainActivity : Activity() {
             headersJson: String,
             uploadId: String
         ): Boolean {
-            val uri = pickedFileUris["$fileName::$fileSize"]
-                ?: pickedFileUris[fileName]?.takeIf { fileSize <= 1L }
-                ?: return false
+            val exact = pickedFileUris["$fileName::$fileSize"]
+            val unknown = unknownSizePicks[fileName]
+            // Never substitute a different known-size file or an ambiguous match.
+            val uri = when {
+                fileSize <= 1L -> pickedFileUris[fileName]
+                unknown != null && exact != null && unknown != exact -> null
+                else -> exact ?: unknown
+            }
+            if (uri == null) {
+                emitLanComplete(uploadId, false, 0, "Could not send file [PICK_MISSING]")
+                return true
+            }
             return streamToLan(uri, uploadUrl, fileSize, mimeType, headersJson, uploadId)
         }
 
@@ -881,6 +894,8 @@ class MainActivity : Activity() {
         ) {
             var conn: HttpURLConnection? = null
             var responseRead = false
+            var awaitingAck = false
+            var readingSource = false
             try {
                 if (canceled.get()) return
                 val realSize = if (fileSize > 1L) fileSize else queryUriMetadata(uri).second
@@ -919,6 +934,7 @@ class MainActivity : Activity() {
                     }
                 }
 
+                readingSource = true
                 val input = contentResolver.openInputStream(uri)
                     ?: throw IllegalStateException("Cannot open file stream")
 
@@ -927,12 +943,15 @@ class MainActivity : Activity() {
                 val buffer = ByteArray(STREAM_CHUNK_SIZE)
 
                 input.use { inStream ->
+                    readingSource = false
                     conn.outputStream.use { outStream ->
                         while (true) {
                             if (canceled.get()) {
                                 throw InterruptedException("Canceled by user")
                             }
+                            readingSource = true
                             val read = inStream.read(buffer)
+                            readingSource = false
                             if (read <= 0) break
                             outStream.write(buffer, 0, read)
                             uploadedBytes += read
@@ -948,12 +967,14 @@ class MainActivity : Activity() {
                                 emitLanProgress(uploadId, pct, uploadedBytes)
                             }
                         }
+                        awaitingAck = uploadedBytes > 0L && (realSize <= 0L || uploadedBytes == realSize)
                         outStream.flush()
                     }
                 }
 
                 val statusCode = conn.responseCode
                 val ok = statusCode in 200..299
+                if (!ok) awaitingAck = false
                 val respStream = if (ok) conn.inputStream else conn.errorStream
                 val body = try {
                     respStream?.bufferedReader()?.use { it.readText() } ?: ""
@@ -968,9 +989,20 @@ class MainActivity : Activity() {
                         "PC did not confirm the transferred byte count"
                     }
                 }
-                emitLanComplete(uploadId, ok, statusCode, body)
+                val result = if (ok) body else "Could not send file [PC_HTTP_$statusCode]"
+                emitLanComplete(uploadId, ok, statusCode, result)
             } catch (e: Exception) {
-                val msg = if (canceled.get()) "CANCELED" else (e.message ?: "LAN upload failed")
+                if (!readingSource) conn?.url?.let { pingCache.remove("${it.host}:${it.port}") }
+                // The web queue treats ACK_LOST as uncertain and avoids automatic resend.
+                val msg = when {
+                    canceled.get() -> "CANCELED"
+                    awaitingAck -> "ACK_LOST"
+                    readingSource -> "Could not send file [SOURCE_READ]"
+                    e is java.net.SocketTimeoutException -> "LAN timeout"
+                    e is java.net.ConnectException || e is java.net.NoRouteToHostException ->
+                        "Could not send file [PC_CONNECT]"
+                    else -> "Could not send file [LAN_STREAM]"
+                }
                 emitLanComplete(uploadId, false, 0, msg)
             } finally {
                 connections.remove(uploadId)
@@ -994,6 +1026,8 @@ class MainActivity : Activity() {
         }
     }
 
+    private var lastTransferHint = -5000L
+
     private fun emitLanComplete(
         uploadId: String,
         ok: Boolean,
@@ -1003,6 +1037,19 @@ class MainActivity : Activity() {
         val safeId = JSONObject.quote(uploadId)
         val safeBody = JSONObject.quote(bodyOrError)
         mainHandler.post {
+            val hint = when {
+                ok || bodyOrError == "CANCELED" -> null
+                bodyOrError == "ACK_LOST" -> "Check the PC before resending. Delivery could not be confirmed."
+                bodyOrError.contains("[PICK_MISSING]") || bodyOrError.contains("[SOURCE_READ]") ->
+                    "Cannot read this file. Select it again from Gallery or Document."
+                bodyOrError.contains("[PC_HTTP_") -> "The PC rejected the file. Check the save folder and disk space."
+                else -> null
+            }
+            val now = android.os.SystemClock.elapsedRealtime()
+            if (hint != null && now - lastTransferHint >= 5000L && !isDestroyedFlag.get()) {
+                lastTransferHint = now
+                Toast.makeText(this@MainActivity, hint, Toast.LENGTH_LONG).show()
+            }
             try {
                 webView.evaluateJavascript(
                     "window.__siteDropLanComplete && window.__siteDropLanComplete($safeId, $ok, $statusCode, $safeBody);",
