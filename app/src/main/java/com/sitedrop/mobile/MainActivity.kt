@@ -3,7 +3,10 @@ package com.sitedrop.mobile
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
-import android.content.ContentValues
+import android.content.ClipData
+import androidx.core.content.FileProvider
+import android.widget.Toast
+import java.io.File
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
@@ -53,6 +56,7 @@ class MainActivity : Activity() {
 
     companion object {
         private const val APP_URL = "https://hugghjbvu.github.io/sitedrop-office/"
+        private const val CAPTURE_PERMISSION = 1004
         private const val FILE_CHOOSER_REQUEST_CODE = 1001
         private const val AUDIO_PERMISSION_REQUEST_CODE = 1002
         private const val CAMERA_PERMISSION_REQUEST_CODE = 1003
@@ -70,7 +74,7 @@ class MainActivity : Activity() {
 
     // File chooser state
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
-    private var pendingCameraUri: Uri? = null
+    private var pendingCapture: File? = null
 
     // WebRTC / Voice recording permission state
     private var pendingWebPermissionRequest: PermissionRequest? = null
@@ -298,89 +302,95 @@ class MainActivity : Activity() {
                 this@MainActivity.filePathCallback?.onReceiveValue(null)
                 this@MainActivity.filePathCallback = filePathCallback
 
-                val acceptTypes = fileChooserParams?.acceptTypes ?: arrayOf("*/*")
-                val captureEnabled = fileChooserParams?.isCaptureEnabled == true
-                val allowMultiple =
-                    fileChooserParams?.mode == FileChooserParams.MODE_OPEN_MULTIPLE
-
-                val wantsImageOnly = acceptTypes.any { it.startsWith("image/") } &&
-                    acceptTypes.none { it.startsWith("video/") || it == "*/*" }
-
-                if (captureEnabled && wantsImageOnly) {
-                    launchCameraCapture()
-                    return true
+                val types = fileChooserParams?.acceptTypes.orEmpty()
+                    .flatMap { it.split(',') }
+                    .map { it.trim().lowercase() }
+                    .filter { it.contains('/') }
+                    .distinct()
+                val multiple = fileChooserParams?.mode == FileChooserParams.MODE_OPEN_MULTIPLE
+                val visual = types.isNotEmpty() && types.all {
+                    it.startsWith("image/") || it.startsWith("video/")
                 }
-
-                val contentIntent = Intent(Intent.ACTION_GET_CONTENT).apply {
-                    addCategory(Intent.CATEGORY_OPENABLE)
-                    type = if (acceptTypes.size == 1 && acceptTypes[0].isNotBlank()) {
-                        acceptTypes[0]
-                    } else {
-                        "*/*"
-                    }
-                    if (acceptTypes.size > 1) {
-                        val validMimes = acceptTypes.filter { it.contains("/") }.toTypedArray()
-                        if (validMimes.isNotEmpty()) {
-                            putExtra(Intent.EXTRA_MIME_TYPES, validMimes)
+                when {
+                    fileChooserParams?.isCaptureEnabled == true && types.none { it.startsWith("video/") } -> {
+                        if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+                            launchCameraCapture()
+                        } else {
+                            requestPermissions(arrayOf(Manifest.permission.CAMERA), CAPTURE_PERMISSION)
                         }
                     }
-                    putExtra(Intent.EXTRA_ALLOW_MULTIPLE, allowMultiple)
-                }
-
-                val chooserIntents = mutableListOf<Intent>()
-                if (acceptTypes.any { it.startsWith("image/") || it == "*/*" }) {
-                    createCameraIntent()?.let { chooserIntents.add(it) }
-                }
-
-                val chooser = Intent.createChooser(contentIntent, "Select files").apply {
-                    if (chooserIntents.isNotEmpty()) {
-                        putExtra(Intent.EXTRA_INITIAL_INTENTS, chooserIntents.toTypedArray())
+                    visual -> openGallery(types, multiple)
+                    else -> {
+                        val documents = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                            addCategory(Intent.CATEGORY_OPENABLE)
+                            type = types.singleOrNull() ?: "*/*"
+                            putExtra(Intent.EXTRA_ALLOW_MULTIPLE, multiple)
+                            if (types.size > 1 && "*/*" !in types) {
+                                putExtra(Intent.EXTRA_MIME_TYPES, types.toTypedArray())
+                            }
+                        }
+                        if (!launchPicker(documents)) pickerError("Files app unavailable")
                     }
                 }
-
-                return try {
-                    @Suppress("DEPRECATION")
-                    startActivityForResult(chooser, FILE_CHOOSER_REQUEST_CODE)
-                    true
-                } catch (_: Exception) {
-                    this@MainActivity.filePathCallback = null
-                    false
-                }
+                return true
             }
         }
     }
 
-    private fun createCameraIntent(): Intent? {
-        return try {
-            val values = ContentValues().apply {
-                put(MediaStore.Images.Media.DISPLAY_NAME, "SiteDrop_${System.currentTimeMillis()}.jpg")
-                put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-            }
-            val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
-                ?: return null
-            pendingCameraUri = uri
-            Intent(MediaStore.ACTION_IMAGE_CAPTURE).apply {
-                putExtra(MediaStore.EXTRA_OUTPUT, uri)
-                addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            }
-        } catch (_: Exception) {
-            null
+    private fun pickerError(message: String) {
+        pendingCapture?.delete()
+        pendingCapture = null
+        val callback = filePathCallback
+        filePathCallback = null
+        callback?.onReceiveValue(null)
+        Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+    }
+
+    private fun launchPicker(intent: Intent): Boolean = try {
+        @Suppress("DEPRECATION")
+        startActivityForResult(intent, FILE_CHOOSER_REQUEST_CODE)
+        true
+    } catch (_: Exception) {
+        false
+    }
+
+    private fun openGallery(types: List<String>, multiple: Boolean) {
+        val mediaType = when {
+            types.all { it.startsWith("image/") } -> "image/*"
+            types.all { it.startsWith("video/") } -> "video/*"
+            else -> null // No MIME restriction means photos AND videos in Photo Picker.
         }
+        // Also works on devices with the backported system photo picker.
+        val photos = Intent("android.provider.action.PICK_IMAGES").apply {
+            if (mediaType != null) type = mediaType
+            if (multiple) {
+                val limit = if (Build.VERSION.SDK_INT >= 33) MediaStore.getPickImagesMaxLimit() else 150
+                putExtra("android.provider.extra.PICK_IMAGES_MAX", limit)
+            }
+        }
+        if (launchPicker(photos)) return
+        val gallery = Intent(Intent.ACTION_PICK).apply {
+            type = mediaType ?: "image/*"
+            if (mediaType == null) putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("image/*", "video/*"))
+            putExtra(Intent.EXTRA_ALLOW_MULTIPLE, multiple)
+        }
+        if (!launchPicker(gallery)) pickerError("No photo gallery available")
     }
 
     private fun launchCameraCapture() {
-        val camIntent = createCameraIntent()
-        if (camIntent == null) {
-            filePathCallback?.onReceiveValue(null)
-            filePathCallback = null
-            return
-        }
         try {
-            @Suppress("DEPRECATION")
-            startActivityForResult(camIntent, FILE_CHOOSER_REQUEST_CODE)
+            val dir = File(cacheDir, "captures").apply { mkdirs() }
+            val photo = File.createTempFile("SiteDrop_", ".jpg", dir)
+            pendingCapture = photo
+            val uri = FileProvider.getUriForFile(this, "$packageName.camera", photo)
+            val camera = Intent(MediaStore.ACTION_IMAGE_CAPTURE).apply {
+                putExtra(MediaStore.EXTRA_OUTPUT, uri)
+                clipData = ClipData.newRawUri("SiteDrop photo", uri)
+                addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            if (!launchPicker(camera)) pickerError("Camera unavailable")
         } catch (_: Exception) {
-            filePathCallback?.onReceiveValue(null)
-            filePathCallback = null
+            pickerError("Could not prepare camera photo")
         }
     }
 
@@ -389,29 +399,28 @@ class MainActivity : Activity() {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode != FILE_CHOOSER_REQUEST_CODE) return
 
-        val callback = filePathCallback
+        val callback = filePathCallback ?: return
         filePathCallback = null
-        if (callback == null) return
-
+        val photo = pendingCapture
+        pendingCapture = null
         if (resultCode != RESULT_OK) {
+            photo?.delete()
             callback.onReceiveValue(null)
             return
         }
 
         val uris = mutableListOf<Uri>()
-        if (data == null || (data.data == null && data.clipData == null)) {
-            pendingCameraUri?.let { uris.add(it) }
+        if (photo != null && photo.length() > 0L) {
+            uris.add(FileProvider.getUriForFile(this, "$packageName.camera", photo))
         } else {
-            data.clipData?.let { clip ->
+            photo?.delete()
+            data?.clipData?.let { clip ->
                 for (i in 0 until clip.itemCount) {
                     clip.getItemAt(i).uri?.let { uris.add(it) }
                 }
             }
-            if (uris.isEmpty()) {
-                data.data?.let { uris.add(it) }
-            }
+            if (uris.isEmpty()) data?.data?.let { uris.add(it) }
         }
-        pendingCameraUri = null
 
         // Register picked URIs on background thread so large multi-select never blocks UI
         if (uris.isNotEmpty()) {
@@ -437,6 +446,15 @@ class MainActivity : Activity() {
         grantResults: IntArray
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == CAPTURE_PERMISSION) {
+            if (filePathCallback == null) return
+            if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
+                launchCameraCapture()
+            } else {
+                pickerError("Allow Camera in Settings > Apps > Site Drop > Permissions")
+            }
+            return
+        }
         if (requestCode == AUDIO_PERMISSION_REQUEST_CODE || requestCode == CAMERA_PERMISSION_REQUEST_CODE) {
             val req = pendingWebPermissionRequest
             pendingWebPermissionRequest = null
