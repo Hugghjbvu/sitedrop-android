@@ -65,6 +65,10 @@ jobs:
               id 'org.jetbrains.kotlin.android'
           }
 
+          dependencies {
+              implementation 'androidx.core:core:1.12.0'
+          }
+
           android {
               namespace 'com.sitedrop.mobile'
               compileSdk 34
@@ -73,8 +77,8 @@ jobs:
                   applicationId "com.sitedrop.mobile"
                   minSdk 24
                   targetSdk 34
-                  versionCode 3
-                  versionName "1.2.0"
+                  versionCode 4
+                  versionName "1.2.1"
               }
 
               buildTypes {
@@ -95,6 +99,14 @@ jobs:
           }
           EOF
 
+          echo 'android.useAndroidX=true' >> gradle.properties
+          mkdir -p app/src/main/res/xml
+          cat << 'EOF' > app/src/main/res/xml/camera_paths.xml
+          <paths>
+              <cache-path name="captures" path="captures/" />
+          </paths>
+          EOF
+
           cat << 'EOF' > app/src/main/AndroidManifest.xml
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
@@ -113,6 +125,15 @@ jobs:
                   android:supportsRtl="true"
                   android:theme="@android:style/Theme.Material.Light.NoActionBar"
                   android:usesCleartextTraffic="true">
+
+                  <provider
+                      android:name="androidx.core.content.FileProvider"
+                      android:authorities="com.sitedrop.mobile.camera"
+                      android:exported="false"
+                      android:grantUriPermissions="true">
+                      <meta-data android:name="android.support.FILE_PROVIDER_PATHS"
+                          android:resource="@xml/camera_paths" />
+                  </provider>
 
                   <activity
                       android:name=".MainActivity"
