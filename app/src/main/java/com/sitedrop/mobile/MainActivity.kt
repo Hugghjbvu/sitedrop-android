@@ -36,7 +36,7 @@ import android.widget.ProgressBar
 import android.widget.TextView
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.BufferedOutputStream
+import java.util.concurrent.Executors
 import java.io.ByteArrayOutputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
@@ -89,6 +89,8 @@ class MainActivity : Activity() {
     private var cachedLanPcsJson: String = "[]"
     private val pingCache = ConcurrentHashMap<String, Pair<Boolean, Long>>()
     private val activeUploads = ConcurrentHashMap<String, AtomicBoolean>()
+    private val connections = ConcurrentHashMap<String, HttpURLConnection>()
+    private val uploadPool = Executors.newFixedThreadPool(2)
     private val isDestroyedFlag = AtomicBoolean(false)
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -415,14 +417,18 @@ class MainActivity : Activity() {
         if (uris.isNotEmpty()) {
             val snapshot = uris.toList()
             Thread {
+                // Send must not race the URI index and accidentally switch to Cloud.
                 for (uri in snapshot) {
                     val meta = queryUriMetadata(uri)
                     registerUriForLan(uri, meta.first, meta.second)
                 }
+                mainHandler.post {
+                    if (!isDestroyedFlag.get()) callback.onReceiveValue(snapshot.toTypedArray())
+                }
             }.apply { isDaemon = true }.start()
+        } else {
+            callback.onReceiveValue(null)
         }
-
-        callback.onReceiveValue(if (uris.isEmpty()) null else uris.toTypedArray())
     }
 
     override fun onRequestPermissionsResult(
@@ -620,6 +626,11 @@ class MainActivity : Activity() {
     }
 
     private fun resolveMimeType(uri: Uri, fileName: String, fallbackMime: String): String {
+        // Providers may report APK archives as ZIP and EXE files as generic binary.
+        when (fileName.substringAfterLast('.', "").lowercase()) {
+            "apk" -> return "application/vnd.android.package-archive"
+            "exe" -> return "application/vnd.microsoft.portable-executable"
+        }
         val fromResolver = try {
             contentResolver.getType(uri)
         } catch (_: Exception) {
@@ -798,6 +809,10 @@ class MainActivity : Activity() {
         @JavascriptInterface
         fun cancelLanUpload(uploadId: String) {
             activeUploads[uploadId]?.set(true)
+            // Interrupt an in-flight socket write without blocking the JS bridge.
+            connections[uploadId]?.let { connection ->
+                Thread { runCatching { connection.disconnect() } }.start()
+            }
         }
 
         @JavascriptInterface
@@ -810,104 +825,141 @@ class MainActivity : Activity() {
             uploadId: String
         ): Boolean {
             val uri = pickedFileUris["$fileName::$fileSize"]
-                ?: pickedFileUris[fileName]
+                ?: pickedFileUris[fileName]?.takeIf { fileSize <= 1L }
                 ?: return false
+            return streamToLan(uri, uploadUrl, fileSize, mimeType, headersJson, uploadId)
+        }
 
+        // A share ID survives filename normalization and same-name, same-size batches.
+        @JavascriptInterface
+        fun uploadSharedToLan(
+            uploadUrl: String, shareId: String, mimeType: String,
+            headersJson: String, uploadId: String
+        ): Boolean {
+            val uri = sharedFileUris[shareId] ?: return false
+            return streamToLan(uri, uploadUrl, 0L, mimeType, headersJson, uploadId)
+        }
+
+        private fun streamToLan(
+            uri: Uri, uploadUrl: String, fileSize: Long, mimeType: String,
+            headersJson: String, uploadId: String
+        ): Boolean {
+            if (isDestroyedFlag.get()) return false
             val canceled = AtomicBoolean(false)
-            activeUploads[uploadId] = canceled
+            if (activeUploads.putIfAbsent(uploadId, canceled) != null) return false
 
-            Thread {
-                var conn: HttpURLConnection? = null
-                try {
-                    val realSize = if (fileSize > 0L) fileSize else queryUriMetadata(uri).second
-                    val url = URL(uploadUrl)
-                    conn = (url.openConnection() as HttpURLConnection).apply {
-                        requestMethod = "POST"
-                        doOutput = true
-                        connectTimeout = 8_000
-                        readTimeout = 0
-                        if (realSize > 0L) {
-                            setFixedLengthStreamingMode(realSize)
-                        } else {
-                            setChunkedStreamingMode(STREAM_CHUNK_SIZE)
-                        }
-                        setRequestProperty(
-                            "Content-Type",
-                            mimeType.ifBlank { "application/octet-stream" }
-                        )
+            try {
+                uploadPool.execute { runUpload(uri, uploadUrl, fileSize, mimeType, headersJson, uploadId, canceled) }
+            } catch (_: java.util.concurrent.RejectedExecutionException) {
+                activeUploads.remove(uploadId)
+                return false
+            }
+            return true
+        }
+
+        private fun runUpload(
+            uri: Uri, uploadUrl: String, fileSize: Long, mimeType: String,
+            headersJson: String, uploadId: String, canceled: AtomicBoolean
+        ) {
+            var conn: HttpURLConnection? = null
+            var responseRead = false
+            try {
+                if (canceled.get()) return
+                val realSize = if (fileSize > 1L) fileSize else queryUriMetadata(uri).second
+                val url = URL(uploadUrl)
+                conn = (url.openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    doOutput = true
+                    connectTimeout = 8_000
+                    readTimeout = 60_000
+                    instanceFollowRedirects = false
+                    if (realSize > 0L) {
+                        setFixedLengthStreamingMode(realSize)
+                    } else {
+                        setChunkedStreamingMode(STREAM_CHUNK_SIZE)
                     }
+                    setRequestProperty(
+                        "Content-Type",
+                        mimeType.ifBlank { "application/octet-stream" }
+                    )
+                }
 
-                    if (headersJson.isNotBlank()) {
-                        try {
-                            val hdrs = JSONObject(headersJson)
-                            val keys = hdrs.keys()
-                            while (keys.hasNext()) {
-                                val k = keys.next()
-                                val v = hdrs.optString(k, "")
-                                if (k.isNotBlank() && v.isNotBlank()) {
-                                    conn.setRequestProperty(k, v)
-                                }
-                            }
-                        } catch (_: Exception) {
-                        }
-                    }
-
-                    val input = contentResolver.openInputStream(uri)
-                        ?: throw IllegalStateException("Cannot open file stream")
-
-                    var uploadedBytes = 0L
-                    var lastReportTime = 0L
-                    val buffer = ByteArray(STREAM_CHUNK_SIZE)
-
-                    input.use { inStream ->
-                        BufferedOutputStream(conn.outputStream, STREAM_CHUNK_SIZE).use { outStream ->
-                            while (true) {
-                                if (canceled.get()) {
-                                    throw InterruptedException("Canceled by user")
-                                }
-                                val read = inStream.read(buffer)
-                                if (read <= 0) break
-                                outStream.write(buffer, 0, read)
-                                uploadedBytes += read
-
-                                val now = System.currentTimeMillis()
-                                if (now - lastReportTime >= 150L) {
-                                    lastReportTime = now
-                                    val pct = if (realSize > 0L) {
-                                        ((uploadedBytes * 99L) / realSize).toInt().coerceIn(0, 99)
-                                    } else {
-                                        50
-                                    }
-                                    emitLanProgress(uploadId, pct, uploadedBytes)
-                                }
-                            }
-                            outStream.flush()
-                        }
-                    }
-
-                    val statusCode = conn.responseCode
-                    val ok = statusCode in 200..299
-                    val respStream = if (ok) conn.inputStream else conn.errorStream
-                    val body = try {
-                        respStream?.bufferedReader()?.use { it.readText() } ?: ""
-                    } catch (_: Exception) {
-                        ""
-                    }
-
-                    emitLanComplete(uploadId, ok, statusCode, body)
-                } catch (e: Exception) {
-                    val msg = if (canceled.get()) "CANCELED" else (e.message ?: "LAN upload failed")
-                    emitLanComplete(uploadId, false, 0, msg)
-                } finally {
-                    activeUploads.remove(uploadId)
+                connections[uploadId] = conn
+                if (canceled.get()) return
+                if (headersJson.isNotBlank()) {
                     try {
-                        conn?.disconnect()
+                        val hdrs = JSONObject(headersJson)
+                        val keys = hdrs.keys()
+                        while (keys.hasNext()) {
+                            val k = keys.next()
+                            val v = hdrs.optString(k, "")
+                            if (k.isNotBlank() && v.isNotBlank()) {
+                                conn.setRequestProperty(k, v)
+                            }
+                        }
                     } catch (_: Exception) {
                     }
                 }
-            }.apply { isDaemon = true }.start()
 
-            return true
+                val input = contentResolver.openInputStream(uri)
+                    ?: throw IllegalStateException("Cannot open file stream")
+
+                var uploadedBytes = 0L
+                var lastReportTime = android.os.SystemClock.elapsedRealtime()
+                val buffer = ByteArray(STREAM_CHUNK_SIZE)
+
+                input.use { inStream ->
+                    conn.outputStream.use { outStream ->
+                        while (true) {
+                            if (canceled.get()) {
+                                throw InterruptedException("Canceled by user")
+                            }
+                            val read = inStream.read(buffer)
+                            if (read <= 0) break
+                            outStream.write(buffer, 0, read)
+                            uploadedBytes += read
+
+                            val now = android.os.SystemClock.elapsedRealtime()
+                            if (now - lastReportTime >= 200L) {
+                                lastReportTime = now
+                                val pct = if (realSize > 0L) {
+                                    ((uploadedBytes * 99L) / realSize).toInt().coerceIn(0, 99)
+                                } else {
+                                    50
+                                }
+                                emitLanProgress(uploadId, pct, uploadedBytes)
+                            }
+                        }
+                        outStream.flush()
+                    }
+                }
+
+                val statusCode = conn.responseCode
+                val ok = statusCode in 200..299
+                val respStream = if (ok) conn.inputStream else conn.errorStream
+                val body = try {
+                    respStream?.bufferedReader()?.use { it.readText() } ?: ""
+                } catch (_: Exception) {
+                    ""
+                }
+
+                if (ok) {
+                    val ack = JSONObject(body)
+                    responseRead = true
+                    check(ack.optBoolean("ok") && ack.optLong("fileSize", -1L) == uploadedBytes) {
+                        "PC did not confirm the transferred byte count"
+                    }
+                }
+                emitLanComplete(uploadId, ok, statusCode, body)
+            } catch (e: Exception) {
+                val msg = if (canceled.get()) "CANCELED" else (e.message ?: "LAN upload failed")
+                emitLanComplete(uploadId, false, 0, msg)
+            } finally {
+                connections.remove(uploadId)
+                activeUploads.remove(uploadId)
+                // Fully consumed responses permit HTTP connection reuse.
+                if (canceled.get() || !responseRead) runCatching { conn?.disconnect() }
+            }
         }
     }
 
@@ -955,6 +1007,12 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         isDestroyedFlag.set(true)
+        activeUploads.values.forEach { it.set(true) }
+        uploadPool.shutdownNow()
+        val pending = connections.values.toList()
+        if (pending.isNotEmpty()) Thread {
+            pending.forEach { runCatching { it.disconnect() } }
+        }.start()
         super.onDestroy()
     }
 }
