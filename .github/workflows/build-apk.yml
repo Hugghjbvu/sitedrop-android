@@ -205,10 +205,14 @@ jobs:
           tools="$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)"
           "$tools/apksigner" sign --ks "$key" --ks-type PKCS12 --ks-pass env:KS_PASS --key-pass env:KS_PASS --out SiteDrop-Android.apk app/build/outputs/apk/release/app-release-unsigned.apk
           "$tools/apksigner" verify --verbose --print-certs SiteDrop-Android.apk > verify.txt
-          cert="$(awk '/Signer #1 certificate SHA-256 digest:/ {print $NF}' verify.txt)"
+          cat verify.txt
+          cert="$(openssl pkcs12 -legacy -in "$key" -passin env:KS_PASS -clcerts -nokeys | openssl x509 -outform DER | sha256sum | cut -d' ' -f1)"
+          grep -Fiq "$cert" verify.txt || { echo "::error::APK signer differs from certificate"; exit 1; }
           [[ "$cert" =~ ^[0-9a-f]{64}$ ]]
-          actual="$("$tools/aapt" dump badging SiteDrop-Android.apk | sed -n '1p')"
-          [[ "$actual" == *"name='com.sitedrop.mobile' versionCode='$APK_CODE'"* ]]
+          "$tools/aapt" dump badging SiteDrop-Android.apk > package.txt
+          grep '^package:' package.txt
+          grep -Fq "name='com.sitedrop.mobile'" package.txt
+          grep -Fq "versionCode='$APK_CODE'" package.txt
           jq -n --argjson versionCode "$APK_CODE" --argjson size "$(stat -c %s SiteDrop-Android.apk)" --arg sha256 "$(sha256sum SiteDrop-Android.apk | cut -d' ' -f1)" --arg signer "$cert" '{versionCode:$versionCode,size:$size,sha256:$sha256,signer:$signer}' > update.json
 
       - name: Save installer for validation
