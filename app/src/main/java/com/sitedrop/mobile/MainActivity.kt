@@ -12,6 +12,7 @@ import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
 import android.net.Uri
+import android.provider.DocumentsContract
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -70,7 +71,7 @@ class MainActivity : Activity() {
     }
 
     private lateinit var webView: WebView
-    private lateinit var splashOverlay: LinearLayout
+    private lateinit var splashOverlay: FrameLayout
     private val mainHandler = Handler(Looper.getMainLooper())
     private var pageLoadedOnce = false
 
@@ -185,17 +186,10 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun buildSplashOverlay(): LinearLayout {
-        return LinearLayout(this).apply {
+    private fun buildSplashOverlay(): FrameLayout {
+        val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
-            setBackgroundColor(Color.WHITE)
-            layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT
-            )
-
-            setBackgroundColor(Color.parseColor("#F8FAFC"))
             fun dp(value: Int) = (value * resources.displayMetrics.density).toInt()
             addView(android.widget.ImageView(this@MainActivity).apply {
                 setImageResource(R.mipmap.ic_launcher)
@@ -214,10 +208,17 @@ class MainActivity : Activity() {
                 }
             }, dp(8), dp(8))
         }
+        return FrameLayout(this).apply {
+            setBackgroundColor(Color.parseColor("#F8FAFC"))
+            addView(content, FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER
+            ))
+        }
     }
 
     // Only transfer a port to our top-level Pages document. No file paths or
-    // credentials cross the bridge. Android grants a single user-chosen URI.
+    // credentials cross the bridge. Use only the folder granted by the system picker.
     private val saveThread = HandlerThread("SiteDropSave").apply { start() }
     private val saveHandler = Handler(saveThread.looper)
     private var savePort: WebMessagePort? = null
@@ -225,9 +226,54 @@ class MainActivity : Activity() {
     private var sink: java.io.OutputStream? = null
     private var remaining = 0L
 
+    private val folderPrefs by lazy { getSharedPreferences("downloads", MODE_PRIVATE) }
+    private var outputDocument: Uri? = null
+    private var saveName = ""
+    private var saveType = ""
+
+    private fun openInFolder(tree: Uri) {
+        val parent = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
+        // Create a fresh document, even for repeated filenames.
+        val file = requireNotNull(DocumentsContract.createDocument(contentResolver, parent, saveType, saveName))
+        outputDocument = file
+        sink = requireNotNull(contentResolver.openOutputStream(file, "w")).buffered()
+    }
+
+    private fun beginSave(port: WebMessagePort) {
+        val saved = folderPrefs.getString("folder", null)?.let { Uri.parse(it) }
+        if (saved != null) {
+            try {
+                openInFolder(saved)
+                replySave(port, "next")
+                return
+            } catch (e: Exception) {
+                if (outputDocument != null || (e !is SecurityException && e !is java.io.FileNotFoundException && e !is IllegalArgumentException)) throw e
+                folderPrefs.edit().remove("folder").apply()
+            }
+        }
+        mainHandler.post {
+            if (pickerPort != null || isFinishing || isDestroyed) {
+                saveHandler.post { replySave(port, "error") }
+                return@post
+            }
+            pickerPort = port
+            val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).addFlags(
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+                    Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or Intent.FLAG_GRANT_PREFIX_URI_PERMISSION
+            )
+            try { startActivityForResult(intent, 1010) }
+            catch (_: Exception) {
+                pickerPort = null
+                saveHandler.post { replySave(port, "error") }
+            }
+        }
+    }
+
     private fun closeSave() {
         runCatching { sink?.close() }
         sink = null
+        outputDocument?.let { file -> runCatching { DocumentsContract.deleteDocument(contentResolver, file) } }
+        outputDocument = null
         remaining = 0
     }
 
@@ -256,30 +302,16 @@ class MainActivity : Activity() {
                             val meta = JSONObject(data)
                             remaining = meta.getLong("size")
                             require(remaining >= 0)
-                            val name = meta.getString("name").substringAfterLast('/').substringAfterLast(92.toChar()).take(180)
-                            val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
-                                addCategory(Intent.CATEGORY_OPENABLE)
-                                type = meta.optString("type").substringBefore(';').ifBlank { "application/octet-stream" }
-                                putExtra(Intent.EXTRA_TITLE, name.ifBlank { "download" })
-                            }
-                            mainHandler.post {
-                                if (pickerPort != null || isFinishing || isDestroyed) {
-                                    replySave(source, "error")
-                                } else {
-                                    pickerPort = source
-                                    try { startActivityForResult(intent, 1010) }
-                                    catch (_: Exception) {
-                                        pickerPort = null
-                                        replySave(source, "error")
-                                    }
-                                }
-                            }
+                            saveName = meta.getString("name").substringAfterLast('/').substringAfterLast(92.toChar()).take(180).ifBlank { "download" }
+                            saveType = meta.optString("type").substringBefore(';').ifBlank { "application/octet-stream" }
+                            beginSave(source)
                         }
                         data == "abort!" -> closeSave()
                         data == "done!" -> {
                             check(remaining == 0L)
                             requireNotNull(sink).close()
                             sink = null
+                            outputDocument = null
                             replySave(source, "saved")
                         }
                         else -> {
@@ -500,7 +532,10 @@ class MainActivity : Activity() {
                     replySave(port, "cancel")
                 } else {
                     try {
-                        sink = requireNotNull(contentResolver.openOutputStream(target, "w")).buffered()
+                        val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                        contentResolver.takePersistableUriPermission(target, flags)
+                        openInFolder(target)
+                        folderPrefs.edit().putString("folder", target.toString()).apply()
                         replySave(port, "next")
                     } catch (_: Exception) {
                         closeSave()
@@ -1173,13 +1208,37 @@ class MainActivity : Activity() {
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
-        if (::webView.isInitialized && webView.canGoBack()) {
-            webView.goBack()
-        } else {
-            @Suppress("DEPRECATION")
-            super.onBackPressed()
+        if (!::webView.isInitialized || isFinishing) return
+        webView.evaluateJavascript("""
+            (function() {
+                if (!window.dispatchEvent(new Event('sitedrop-back', {cancelable:true}))) return true;
+                if (document.querySelector('[role="dialog"],[role="menu"],[aria-modal="true"]')) {
+                    window.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape',code:'Escape',bubbles:true}));
+                    return true;
+                }
+                return false;
+            })()
+        """.trimIndent()) { handled ->
+            if (isDestroyed || isFinishing) return@evaluateJavascript
+            if (handled == "true") {
+                lastRootBack = 0L
+            } else if (webView.canGoBack()) {
+                lastRootBack = 0L
+                webView.goBack()
+            } else {
+                val now = android.os.SystemClock.elapsedRealtime()
+                if (lastRootBack != 0L && now - lastRootBack < 2000L) {
+                    lastRootBack = 0L
+                    moveTaskToBack(true)
+                } else {
+                    lastRootBack = now
+                    Toast.makeText(this, "Press Back again to minimize SiteDrop", Toast.LENGTH_SHORT).show()
+                }
+            }
         }
     }
+
+    private var lastRootBack = 0L
 
     override fun onDestroy() {
         isDestroyedFlag.set(true)
