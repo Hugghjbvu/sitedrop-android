@@ -281,6 +281,33 @@ class MainActivity : Activity() {
         runCatching { port.postMessage(WebMessage(result)) }.onFailure { closeSave() }
     }
 
+    // Resolve only opaque handles issued after a successful SAF write.
+    private fun openSaved(port: WebMessagePort, handle: String) {
+        require(handle.length == 36 && java.util.UUID.fromString(handle).toString() == handle)
+        val key = "document:$handle"
+        val uri = folderPrefs.getString(key, null)?.let { Uri.parse(it) }
+        if (uri == null || !runCatching {
+                contentResolver.openFileDescriptor(uri, "r")?.use { true } ?: false
+            }.getOrDefault(false)) {
+            folderPrefs.edit().remove(key).apply()
+            replySave(port, "missing")
+            return
+        }
+        val mime = contentResolver.getType(uri) ?: "application/octet-stream"
+        mainHandler.post {
+            val result = try {
+                startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri, mime)
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
+                "opened"
+            } catch (_: android.content.ActivityNotFoundException) {
+                "unsupported"
+            } catch (_: Exception) { "error" }
+            saveHandler.post { if (port === savePort) replySave(port, result) }
+        }
+    }
+
+    private var rememberSave = false
+
     private fun installSaveChannel(url: String?) {
         if (url == null || !url.startsWith(APP_URL) || webView.url != url) return
         val ports = webView.createWebMessageChannel()
@@ -300,6 +327,11 @@ class MainActivity : Activity() {
                         data.startsWith("{") -> {
                             closeSave()
                             val meta = JSONObject(data)
+                            if (meta.has("open")) {
+                                openSaved(source, meta.getString("open"))
+                                return
+                            }
+                            rememberSave = meta.optBoolean("remember", false)
                             remaining = meta.getLong("size")
                             require(remaining >= 0)
                             saveName = meta.getString("name").substringAfterLast('/').substringAfterLast(92.toChar()).take(180).ifBlank { "download" }
@@ -311,8 +343,13 @@ class MainActivity : Activity() {
                             check(remaining == 0L)
                             requireNotNull(sink).close()
                             sink = null
+                            val saved = requireNotNull(outputDocument)
                             outputDocument = null
-                            replySave(source, "saved")
+                            if (rememberSave) {
+                                val handle = java.util.UUID.randomUUID().toString()
+                                folderPrefs.edit().putString("document:$handle", saved.toString()).apply()
+                                replySave(source, "saved:$handle")
+                            } else replySave(source, "saved")
                         }
                         else -> {
                             require(data.length <= 262144)
