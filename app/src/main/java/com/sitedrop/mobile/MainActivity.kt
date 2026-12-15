@@ -35,7 +35,9 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
 import android.widget.LinearLayout
-import android.widget.ProgressBar
+import android.webkit.WebMessage
+import android.webkit.WebMessagePort
+import android.os.HandlerThread
 import android.widget.TextView
 import org.json.JSONArray
 import org.json.JSONObject
@@ -124,12 +126,11 @@ class MainActivity : Activity() {
         configureWhiteSystemBars()
 
         setupWebView()
+        webView.loadUrl(APP_URL)
         startBackgroundLanScanner()
 
         // Capture cold-start share intent immediately on background thread (zero UI freeze)
         handleIncomingShareIntent(intent)
-
-        webView.loadUrl(APP_URL)
     }
 
     private val updater by lazy {
@@ -194,41 +195,109 @@ class MainActivity : Activity() {
                 FrameLayout.LayoutParams.MATCH_PARENT
             )
 
-            val title = TextView(this@MainActivity).apply {
-                text = "Site Drop"
-                textSize = 28f
+            setBackgroundColor(Color.parseColor("#F8FAFC"))
+            fun dp(value: Int) = (value * resources.displayMetrics.density).toInt()
+            addView(android.widget.ImageView(this@MainActivity).apply {
+                setImageResource(R.mipmap.ic_launcher)
+            }, dp(64), dp(64))
+            addView(TextView(this@MainActivity).apply {
+                text = "SiteDrop"
+                textSize = 20f
                 setTypeface(null, Typeface.BOLD)
                 setTextColor(Color.parseColor("#0F172A"))
-                gravity = Gravity.CENTER
-            }
-
-            val subtitle = TextView(this@MainActivity).apply {
-                text = "Construction Office File Desk"
-                textSize = 13f
-                setTextColor(Color.parseColor("#64748B"))
-                gravity = Gravity.CENTER
-                setPadding(0, 8, 0, 32)
-            }
-
-            val spinner = ProgressBar(this@MainActivity).apply {
-                isIndeterminate = true
-            }
-
-            addView(title)
-            addView(subtitle)
-            addView(spinner)
+                setPadding(0, dp(14), 0, dp(14))
+            })
+            addView(View(this@MainActivity).apply {
+                background = android.graphics.drawable.GradientDrawable().apply {
+                    shape = android.graphics.drawable.GradientDrawable.OVAL
+                    setColor(Color.parseColor("#F97316"))
+                }
+            }, dp(8), dp(8))
         }
     }
 
-    private fun hideSplashOverlay() {
-        if (splashOverlay.visibility == View.GONE) return
-        splashOverlay.animate()
-            .alpha(0f)
-            .setDuration(220)
-            .withEndAction {
-                splashOverlay.visibility = View.GONE
+    // Only transfer a port to our top-level Pages document. No file paths or
+    // credentials cross the bridge. Android grants a single user-chosen URI.
+    private val saveThread = HandlerThread("SiteDropSave").apply { start() }
+    private val saveHandler = Handler(saveThread.looper)
+    private var savePort: WebMessagePort? = null
+    private var pickerPort: WebMessagePort? = null
+    private var sink: java.io.OutputStream? = null
+    private var remaining = 0L
+
+    private fun closeSave() {
+        runCatching { sink?.close() }
+        sink = null
+        remaining = 0
+    }
+
+    private fun replySave(port: WebMessagePort, result: String) {
+        runCatching { port.postMessage(WebMessage(result)) }.onFailure { closeSave() }
+    }
+
+    private fun installSaveChannel(url: String?) {
+        if (url == null || !url.startsWith(APP_URL) || webView.url != url) return
+        val ports = webView.createWebMessageChannel()
+        val port = ports[0]
+        saveHandler.post {
+            closeSave()
+            savePort?.close()
+            savePort = port
+        }
+        port.setWebMessageCallback(object : WebMessagePort.WebMessageCallback() {
+            override fun onMessage(channel: WebMessagePort, message: WebMessage) {
+                val source = port
+                if (source !== savePort) return
+                try {
+                    val data = requireNotNull(message.data)
+                    when {
+                        data.startsWith("{") -> {
+                            closeSave()
+                            val meta = JSONObject(data)
+                            remaining = meta.getLong("size")
+                            require(remaining >= 0)
+                            val name = meta.getString("name").substringAfterLast('/').substringAfterLast(92.toChar()).take(180)
+                            val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                                addCategory(Intent.CATEGORY_OPENABLE)
+                                type = meta.optString("type").substringBefore(';').ifBlank { "application/octet-stream" }
+                                putExtra(Intent.EXTRA_TITLE, name.ifBlank { "download" })
+                            }
+                            mainHandler.post {
+                                if (pickerPort != null || isFinishing || isDestroyed) {
+                                    replySave(source, "error")
+                                } else {
+                                    pickerPort = source
+                                    try { startActivityForResult(intent, 1010) }
+                                    catch (_: Exception) {
+                                        pickerPort = null
+                                        replySave(source, "error")
+                                    }
+                                }
+                            }
+                        }
+                        data == "abort!" -> closeSave()
+                        data == "done!" -> {
+                            check(remaining == 0L)
+                            requireNotNull(sink).close()
+                            sink = null
+                            replySave(source, "saved")
+                        }
+                        else -> {
+                            require(data.length <= 262144)
+                            val bytes = Base64.decode(data, Base64.NO_WRAP)
+                            require(bytes.size <= remaining)
+                            requireNotNull(sink).write(bytes)
+                            remaining -= bytes.size
+                            replySave(source, "next")
+                        }
+                    }
+                } catch (_: Exception) {
+                    closeSave()
+                    replySave(source, "error")
+                }
             }
-            .start()
+        }, saveHandler)
+        webView.postWebMessage(WebMessage("sitedrop-save", arrayOf(ports[1])), Uri.parse(APP_URL))
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -271,10 +340,15 @@ class MainActivity : Activity() {
                 }
             }
 
+            override fun onPageCommitVisible(view: WebView?, url: String?) {
+                splashOverlay.visibility = View.GONE
+            }
+
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
                 pageLoadedOnce = true
-                hideSplashOverlay()
+                splashOverlay.visibility = View.GONE
+                installSaveChannel(url)
                 // Notify Web App if share data is already ready or still loading
                 mainHandler.postDelayed({
                     notifyWebOfNativeShareIfNeeded()
@@ -416,6 +490,26 @@ class MainActivity : Activity() {
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == 1010) {
+            val port = pickerPort ?: return
+            pickerPort = null
+            val target = data?.data
+            saveHandler.post {
+                if (port !== savePort) return@post
+                if (resultCode != Activity.RESULT_OK || target == null) {
+                    replySave(port, "cancel")
+                } else {
+                    try {
+                        sink = requireNotNull(contentResolver.openOutputStream(target, "w")).buffered()
+                        replySave(port, "next")
+                    } catch (_: Exception) {
+                        closeSave()
+                        replySave(port, "error")
+                    }
+                }
+            }
+            return
+        }
         if (requestCode != FILE_CHOOSER_REQUEST_CODE) return
 
         val callback = filePathCallback ?: return
@@ -1090,6 +1184,12 @@ class MainActivity : Activity() {
     override fun onDestroy() {
         isDestroyedFlag.set(true)
         activeUploads.values.forEach { it.set(true) }
+        saveHandler.post {
+            closeSave()
+            savePort?.close()
+            savePort = null
+            saveThread.quitSafely()
+        }
         uploadPool.shutdownNow()
         val pending = connections.values.toList()
         if (pending.isNotEmpty()) Thread {
