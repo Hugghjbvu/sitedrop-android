@@ -96,6 +96,8 @@ class MainActivity : Activity() {
     // Background Fast LAN discovery & ping cache
     @Volatile
     private var cachedLanPcsJson: String = "[]"
+    private val discoveryWake = java.util.concurrent.Semaphore(0)
+    @Volatile private var foreground = false
     private val pingCache = ConcurrentHashMap<String, Pair<Boolean, Long>>()
     private val activeUploads = ConcurrentHashMap<String, AtomicBoolean>()
     private val connections = ConcurrentHashMap<String, HttpURLConnection>()
@@ -143,10 +145,14 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        foreground = true
+        pingCache.clear()
+        discoveryWake.release()
         updater.resume()
     }
 
     override fun onPause() {
+        foreground = false
         updater.pause()
         super.onPause()
     }
@@ -863,16 +869,31 @@ class MainActivity : Activity() {
         Thread {
             while (!isDestroyedFlag.get()) {
                 try {
-                    cachedLanPcsJson = performUdpDiscovery()
-                } catch (_: Exception) {
-                }
-                try {
-                    Thread.sleep(10_000)
+                    if (!foreground) discoveryWake.acquire()
+                    discoveryWake.drainPermits()
+                    if (isDestroyedFlag.get()) break
+                    if (!foreground) continue
+                    val result = performUdpDiscovery()
+                    publishLanPeers(result)
+                    // Discover an office PC that was started after the phone.
+                    discoveryWake.tryAcquire(if (result == "[]") 2L else 5L, java.util.concurrent.TimeUnit.SECONDS)
                 } catch (_: InterruptedException) {
+                    break
+                } catch (_: Exception) {
                     break
                 }
             }
         }.apply { isDaemon = true }.start()
+    }
+
+    private fun publishLanPeers(peers: String) {
+        if (cachedLanPcsJson == peers) return
+        cachedLanPcsJson = peers
+        mainHandler.post {
+            if (!isDestroyedFlag.get() && foreground && webView.url?.startsWith(APP_URL) == true) {
+                webView.evaluateJavascript("window.dispatchEvent(new Event('sitedrop-lan-change'))", null)
+            }
+        }
     }
 
     private fun performUdpDiscovery(): String {
@@ -904,7 +925,7 @@ class MainActivity : Activity() {
                     // A multi-adapter PC can advertise a VPN address instead of its Wi-Fi address.
                     val ip = recv.address?.hostAddress ?: continue
                     val port = obj.optInt("port", 4545)
-                    if (pcName.isNotEmpty() && ip.isNotEmpty()) {
+                    if (pcName.isNotEmpty() && ip.isNotEmpty() && port in 1..65535) {
                         val item = JSONObject().apply {
                             put("pcName", pcName)
                             put("ip", ip)
@@ -912,6 +933,8 @@ class MainActivity : Activity() {
                             put("url", "http://$ip:$port")
                         }
                         found["${pcName.lowercase()}::$ip"] = item
+                        // Immediately publish a newly discovered peer without waiting for the receive timeout.
+                        if (cachedLanPcsJson == "[]") publishLanPeers(JSONArray().put(item).toString())
                     }
                 } catch (_: Exception) {
                     break
@@ -961,7 +984,7 @@ class MainActivity : Activity() {
             } catch (_: Exception) {
                 false
             }
-            pingCache[key] = Pair(reachable, now)
+            if (reachable) pingCache[key] = Pair(true, now) else pingCache.remove(key)
             return reachable
         }
 
@@ -1279,6 +1302,7 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         isDestroyedFlag.set(true)
+        discoveryWake.release()
         activeUploads.values.forEach { it.set(true) }
         saveHandler.post {
             closeSave()
